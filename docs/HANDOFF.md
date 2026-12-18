@@ -1,5 +1,19 @@
 # Handoff
 
+## Code review of 50b7b35
+
+Reviewed the eight PowerShell scripts and the cleanup policy on macOS. Only this handoff changed. All five JSON files parsed and the 36 cleanup targets have unique IDs. No Windows commands ran. The Windows results below are from the earlier session.
+
+### Recommended fixes in priority order
+
+1. Remove the Docker Desktop purge advice from `Invoke-Audit.ps1` (line 643) and `references/clean-catalog.md` (line 42). [Docker documents the reset](https://docs.docker.com/desktop/troubleshoot-and-support/troubleshoot/) as deleting local containers and images. For Docker disks, show [disk usage](https://docs.docker.com/reference/cli/docker/system/df/) and keep any clean-up a separate decision. Give WSL disks their own guidance.
+2. In `WinMaint.Common.ps1`, validate the protection settings and every parent folder before measuring or cleaning a target. Skip the target if any part of its path redirects elsewhere or cannot be checked. In `Invoke-Change.ps1`, require one exact Store app and check the resolved package against the protection list before removal.
+3. Verify required exports in `Backup-State.ps1` before counting them. Save the previous state before changing settings. In `Undo-Change.ps1`, check command failures and confirm the restored setting before closing a journal entry. Keep failed attempts available for retry. Tell users that deleted files cannot be undone and some apps need a manual reinstall.
+4. Include crash history in Clean mode before proposing removal of diagnostic files. If the check fails, keep the files and show that the result is unknown. Currently the Clean section list omits health even though the workflow asks for it.
+5. Match findings by a stable check ID and affected item in `Compare-Audit.ps1`. A change from three blue screens to two still needs attention. Compare only checks that succeeded in both snapshots. Use the same file exclusions for estimates and deletion, including the extra user-temp exclusions.
+
+Start with the Docker wording. Add Windows tests for PowerShell 5.1 and 7 using disposable folders and simulated system changes. Cover redirected folders, failed exports and undo, unavailable crash history, changing event counts, and dry-run estimates. Keep real system changes out of automated tests.
+
 ## Status (2026-11-24)
 
 - The repo is a Claude Code **plugin marketplace** (`.claude-plugin/marketplace.json`) containing one plugin, `windows-maintenance`. The skill lives at `plugins/windows-maintenance/skills/windows-maintenance/`.
