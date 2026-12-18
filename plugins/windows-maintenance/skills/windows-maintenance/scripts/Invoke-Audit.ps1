@@ -125,7 +125,7 @@ Invoke-Section 'storage' {
     $partMap = @{}
     try { foreach ($p in Get-Partition -ErrorAction Stop | Where-Object DriveLetter) { $partMap["$($p.DriveLetter):"] = $p.DiskNumber } } catch { }
     $phys = @()
-    try { $phys = @(Get-PhysicalDisk -ErrorAction Stop) } catch { }
+    try { $phys = @(Get-PhysicalDisk -ErrorAction Stop) } catch { $audit.incomplete += 'storage' }
     $physByNum = @{}
     foreach ($d in $phys) { $physByNum["$($d.DeviceId)"] = $d }
 
@@ -164,6 +164,7 @@ Invoke-Section 'storage' {
         $t = (fsutil behavior query DisableDeleteNotify 2>$null | Out-String)
         if ($t -match 'NTFS DisableDeleteNotify\s*=\s*(\d)') { $trim = ($Matches[1] -eq '0') }
     } catch { }
+    if ($null -eq $trim) { $audit.incomplete += 'storage' }
     if ($trim -eq $false) { Add-Finding "trim" 'medium' 'storage' 'TRIM is disabled for NTFS' 'fsutil reports DisableDeleteNotify = 1.' 'Re-enable with: fsutil behavior set DisableDeleteNotify 0 (admin). Supported Microsoft setting.' }
 
     [ordered]@{ volumes = @($volumes); physicalDisks = @($disks); trimEnabled = $trim; reliabilityCountersNeedAdmin = (-not $isAdmin) }
@@ -185,7 +186,7 @@ Invoke-Section 'cleanup' {
         $block = Get-WMTargetBlock $t $crashStatus
         foreach ($p in $resolved) {
             if ($t.method -in 'file','files-older-than' -and (Test-WMCleanRoot $p)) { $errors++; continue }
-            $m = Measure-WMPath $p $minAge 15 $t.excludeNames
+            $m = Measure-WMPath $p $minAge 30 $t.excludeNames
             $total += $m.TotalBytes; $eligible += $m.EligibleBytes; $files += $m.FileCount; $errors += $m.Errors
             if ($m.Truncated) { $trunc = $true }
         }
@@ -638,10 +639,12 @@ Invoke-Section 'security' {
     try { $out.antivirusProducts = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop | ForEach-Object { $_.displayName }) } catch { }
     try { $out.firewall = @(Get-NetFirewallProfile -ErrorAction Stop | ForEach-Object { [ordered]@{ profile = $_.Name; enabled = [bool]$_.Enabled } })
           foreach ($f in $out.firewall) { if (-not $f.enabled) { Add-Finding "firewall:$($f.profile)" 'high' 'security' "Firewall $($f.profile) profile is off" '' 'Turn it back on in Windows Security > Firewall & network protection.' } } } catch { $audit.incomplete += 'security' }
-    $out.uacEnabled = ((Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA') -ne 0)
+    $lua = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA'
+    $out.uacEnabled = if ($null -eq $lua) { $audit.incomplete += 'security'; 'unknown' } else { $lua -ne 0 }
     if (-not $out.uacEnabled) { Add-Finding "uac" 'high' 'security' 'User Account Control is disabled' '' 'Re-enable UAC.' }
     $sb = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' 'UEFISecureBootEnabled'
     $out.secureBoot = if ($null -eq $sb) { 'unknown/legacy BIOS' } elseif ($sb -eq 1) { 'On' } else { 'Off' }
+    if ($null -eq $sb) { $audit.incomplete += 'security' }
     if ($sb -eq 0) { Add-Finding "secure-boot" 'medium' 'security' 'Secure Boot is off' 'Several anti-cheat systems (e.g. Vanguard, Javelin/EA, FACEIT for some titles) require it, and it protects boot integrity.' 'Enable in BIOS (requires UEFI/GPT boot).' }
     $sac = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' 'VerifiedAndReputablePolicyState'
     $out.smartAppControl = switch ($sac) { 0 { 'Off' } 1 { 'On' } 2 { 'Evaluation' } default { 'unknown' } }
@@ -698,18 +701,20 @@ Invoke-Section 'deep' {
     if ($isAdmin) {
         try {
             $a = (DISM.exe /Online /Cleanup-Image /AnalyzeComponentStore /English 2>&1 | Out-String)
+            if ($LASTEXITCODE) { throw 'DISM analysis failed' }
             $out.componentStore = [ordered]@{
                 actualSize = ([regex]::Match($a, 'Actual Size of Component Store\s*:\s*(.+)')).Groups[1].Value.Trim()
                 reclaimablePackages = ([regex]::Match($a, 'Number of Reclaimable Packages\s*:\s*(\d+)')).Groups[1].Value
                 cleanupRecommended = ([regex]::Match($a, 'Component Store Cleanup Recommended\s*:\s*(\w+)')).Groups[1].Value
             }
             if ($out.componentStore.cleanupRecommended -eq 'Yes') { Add-Finding "component-store" 'low' 'cleanup' 'Windows component store cleanup recommended' "$($out.componentStore.reclaimablePackages) reclaimable packages." 'Approve the component-store target in Clean mode (no /ResetBase).' }
-        } catch { $out.componentStore = "failed: $($_.Exception.Message)" }
+        } catch { $audit.incomplete += 'deep'; $out.componentStore = "failed: $($_.Exception.Message)" }
         try {
             $h = (DISM.exe /Online /Cleanup-Image /CheckHealth /English 2>&1 | Out-String)
+            if ($LASTEXITCODE) { throw 'DISM health check failed' }
             $out.imageHealth = if ($h -match 'No component store corruption detected') { 'Healthy' } elseif ($h -match 'repairable') { 'Repairable corruption' } else { 'See DISM output' }
             if ($out.imageHealth -ne 'Healthy') { Add-Finding "image-health" 'medium' 'health' "Windows image health: $($out.imageHealth)" 'DISM /CheckHealth.' 'Run DISM /Online /Cleanup-Image /RestoreHealth then sfc /scannow (admin, with approval).' }
-        } catch { }
+        } catch { $audit.incomplete += 'deep' }
         try { $out.shadowStorage = (vssadmin list shadowstorage 2>&1 | Out-String).Trim() } catch { }
     } else {
         $audit.incomplete += 'deep'; $out.note = 'Run elevated for component store analysis, image health check and restore-point storage.'
@@ -747,7 +752,8 @@ Invoke-Section 'explorer' {
     foreach ($entry in Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue) {
         $location = "$($entry.InstallLocation)".Trim('"')
         if (!$entry.DisplayName -or $location -notmatch '^[A-Za-z]:\\.' -or $location -match '%') { continue }
-        if ([WinMaint.Fs]::SafePath([IO.Path]::GetDirectoryName($location.TrimEnd('\'))) -and !(Test-Path -LiteralPath $location)) {
+        try { $parent = [IO.Path]::GetDirectoryName($location.TrimEnd('\')) } catch { continue }
+        if ([WinMaint.Fs]::SafePath($parent) -and !(Test-Path -LiteralPath $location -ErrorAction SilentlyContinue)) {
             $scan.leftovers += "$($entry.DisplayName) | Missing installation folder $location (verify in Installed apps)"
         }
     }
@@ -760,6 +766,7 @@ if ($Mode -in 'Ready','Streaming' -or ($Profile -in 'Gaming','Streaming' -and $a
 
 # ============================================================ output
 $audit.findings = @($findings | Sort-Object @{ Expression = { @{ high = 0; medium = 1; low = 2; info = 3 }[$_.severity] } }, area)
+$audit.incomplete = @($audit.incomplete | Select-Object -Unique)
 $audit.finishedAt = (Get-Date).ToString('o')
 $audit.durationSeconds = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
 $audit.driveFree = Get-WMDriveFree
@@ -830,7 +837,7 @@ if ($audit.cleanup) {
         if ($t.blocked) { $notes += $t.blocked }
         if ($t.recoveryUnknown) { $notes += 'recovery unknown, excluded from total' }
         if ($t.blockingProcesses.Count) { $notes += "close: $($t.blockingProcesses -join ', ')" }
-        if ($t.measurementIncomplete) { $notes += 'measurement incomplete (needs admin)' }
+        if ($t.measurementIncomplete) { $notes += 'measurement incomplete (access, time limit or redirected path)' }
         if ($t.method -eq 'tool-command' -and -not $t.toolAvailable) { $notes += 'tool not on PATH' }
         if ($t.method -eq 'report-only') { $notes += 'report only' }
         L "| $($t.id) | $(Esc $t.label) | $($t.tier) | $($t.scope) | $(Format-WMBytes $t.totalBytes) | $(Format-WMBytes $t.estimatedRecoverableBytes) | $(Esc ($notes -join '; ')) |"

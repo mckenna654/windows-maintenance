@@ -236,6 +236,7 @@ function Resolve-WMPaths([string[]]$Paths) {
         $p = Expand-WMPath $raw
         if (-not $p) { continue }
         try {
+            if ($p -notmatch '^[a-z]:\\') { $script:WM_Inaccessible.Add($p); continue }
             if ($p.Contains('*')) {
                 $segments = $p.Split('\')
                 $index = 0
@@ -257,7 +258,10 @@ function Resolve-WMPaths([string[]]$Paths) {
                 # target may exist behind an ACL (e.g. admin-only system folders).
                 $anc = [IO.Path]::GetDirectoryName($p)
                 while ($anc -and -not [IO.Directory]::Exists($anc)) { $anc = [IO.Path]::GetDirectoryName($anc) }
-                if ($anc) { try { [void][IO.Directory]::GetFileSystemEntries($anc) } catch { $script:WM_Inaccessible.Add($p) } }
+                if ($anc) {
+                    if (![WinMaint.Fs]::SafePath($anc)) { $script:WM_Inaccessible.Add($p); continue }
+                    try { [void][IO.Directory]::EnumerateFileSystemEntries($anc).GetEnumerator().MoveNext() } catch { $script:WM_Inaccessible.Add($p) }
+                }
             }
         } catch { $script:WM_Inaccessible.Add($p) }
     }
@@ -324,7 +328,10 @@ function Test-WMCleanRoot([string]$Root) {
         $e = Expand-WMPath $n
         if ($e -and ($full.TrimEnd('\') -ieq $e.TrimEnd('\'))) { return "refused: $full is a top-level system/user folder" }
     }
-    foreach ($pp in ($prot.protectedPathPrefixes + $prot.customPaths)) {
+    foreach ($path in $prot.customPaths) {
+        if ((Test-WMPathUnder $full $path) -or (Test-WMPathUnder $path $full)) { return 'refused by protect.json' }
+    }
+    foreach ($pp in $prot.protectedPathPrefixes) {
         $e = Expand-WMPath $pp
         if (-not $e) { continue }
         if (Test-WMPathUnder $full $e) { return "refused: $full is inside protected location $e" }

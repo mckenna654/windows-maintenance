@@ -91,14 +91,28 @@ try {
     $fixture.profile = 'General'
     $fixture.mode = 'Audit'
     $fixture.explorer = $scan
+    $saved = $fixture.Clone()
+    $saved.startedAt = '2024-12-31'
+    $saved | ConvertTo-Json -Depth 8 | Set-Content "$data/reports/audit-last.json"
+    $saved.profile = 'Gaming'
+    $saved | ConvertTo-Json -Depth 8 | Set-Content "$data/reports/audit-other.json"
+    $history = @(Get-WMHistory $fixture "$data/reports")
+    Assert-True ($history.Count -eq 2 -and $history[1].profile -eq 'General') 'History filtering'
     $full = New-WMDashboard $fixture @($fixture)
     Assert-True ($full.Contains('&lt;script&gt;') -and !$full.Contains('<script>') -and $full.Contains('setup.exe')) 'HTML encoding'
     $share = New-WMDashboard $fixture @() -Privacy
     Assert-True ($share -notmatch 'private-|Users|setup.exe' -and $share.Contains('<strong>1</strong>')) 'Privacy'
     if ($win) {
+        $preview = & "$scripts/Set-AuditSchedule.ps1" -Action Enable
+        Assert-True ($preview -like 'Would schedule*') 'Schedule preview'
+        $off = & "$scripts/Set-AuditSchedule.ps1" -Action Disable
+        Assert-True ($off -like 'Would unregister*') 'Schedule disable preview'
         # Use a disposable profile and a standard read-only audit. No reports leave the runner.
         Remove-Item Function:\Get-CimInstance,Function:\powercfg,Function:\Get-WinEvent
+        $tested = 0
         foreach ($mode in 'Explore','Ready','Streaming','Audit','Clean') {
+            Write-Host "Checking $mode"
+            $tested++
             $out = & "$scripts/Invoke-Audit.ps1" -Mode $mode -ExploreRoots $tmp -Quiet -SampleSeconds 1
             $file = ($out | Where-Object { $_ -like 'AUDIT_JSON:*' }) -replace '^AUDIT_JSON: ',''
             Assert-True ($file -and (Test-Path $file)) "No snapshot in $mode"
@@ -108,6 +122,7 @@ try {
             }
             if ($mode -eq 'Explore') { Assert-True ($snapshot.explorer.duplicates.Count -eq 1) 'Explorer snapshot' }
         }
+        Assert-True ($tested -eq 5) 'Missing audit tests'
         $out = & "$scripts/Invoke-Audit.ps1" -Mode Explore -ExploreRoots $tmp -Quiet -Privacy
         Assert-True ($out -like 'SHARE_HTML:*' -and $out -notlike '*AUDIT_JSON:*') 'Share-only export'
     }

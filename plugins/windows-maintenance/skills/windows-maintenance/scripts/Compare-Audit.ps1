@@ -52,13 +52,13 @@ if ($b.cleanup -and $a.cleanup) {
     L ''
 }
 
-if ($b.startup -and $a.startup) {
+if ('startup' -notin $a.incomplete -and $b.startup -and $a.startup) {
     L "## Startup: $($b.startup.enabledCount) -> $($a.startup.enabledCount) enabled"
     $bs = @{}; foreach ($i in $b.startup.items) { $bs["$($i.source)|$($i.name)"] = $i }
     foreach ($i in $a.startup.items) { $o = $bs["$($i.source)|$($i.name)"]; if ($o -and $o.enabled -ne $i.enabled) { L "- $($i.name) ($($i.source)): $(if ($i.enabled) { 'enabled' } else { 'disabled' })" } }
     L ''
 }
-if ($b.services -and $a.services) {
+if ('services' -notin $a.incomplete -and $b.services -and $a.services) {
     L "## Services: $($b.services.autoStartCount) -> $($a.services.autoStartCount) automatic"
     $bsv = @{}; foreach ($s in $b.services.items) { $bsv[$s.name] = $s }
     foreach ($s in $a.services.items) { $o = $bsv[$s.name]; if ($o -and $o.startMode -ne $s.startMode) { L "- $($s.displayName): $($o.startMode) -> $($s.startMode)" } }
@@ -103,7 +103,7 @@ if ($skipped.Count) { L "- Not comparable (missing, incomplete or legacy): $($sk
 L ''
 
 $from = [datetime]$b.finishedAt; $to = [datetime]$a.startedAt
-$acts = @(Get-WMJournal | Where-Object { $_.time -and ([datetime]$_.time) -ge $from -and ([datetime]$_.time) -le $to })
+$acts = @(Get-WMJournal | Where-Object { $_.kind -ne 'pending' -and $_.time -and ([datetime]$_.time) -ge $from -and ([datetime]$_.time) -le $to })
 L "## Actions taken between audits ($($acts.Count))"
 foreach ($e in $acts) {
     $what = switch ($e.kind) {
