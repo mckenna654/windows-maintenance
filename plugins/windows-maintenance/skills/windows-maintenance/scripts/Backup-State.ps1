@@ -8,8 +8,8 @@
     (HKLM keys are read-only exports).
 #>
 [CmdletBinding()]
-param([string]$Reason = 'pre-change backup')
-$ErrorActionPreference = 'Continue'
+param([string]$Reason = 'pre-change backup', [string[]]$Required = @())
+$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'WinMaint.Common.ps1')
 
 $dir = Join-Path (Initialize-WMDataDir) ("backups\" + (Get-WMTimestamp))
@@ -26,28 +26,72 @@ $regs = [ordered]@{
     'hkcu-gamedvr.reg'           = 'HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR'
     'hkcu-directx-userprefs.reg' = 'HKCU\Software\Microsoft\DirectX\UserGpuPreferences'
 }
-foreach ($f in $regs.Keys) {
-    & reg.exe export $regs[$f] (Join-Path $dir $f) /y 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) { $done.Add($f) }
+$failed = @()
+$absent = @()
+function Save-Export([string]$File, [scriptblock]$Export) {
+    if ($Required.Count -and $File -notin $Required) { return }
+    $destination = Join-Path $dir $File
+    try {
+        & $Export $destination
+        if ((Get-Item -LiteralPath $destination -ErrorAction Stop).Length -le 0) { throw 'Empty export' }
+        $done.Add($File)
+    } catch {
+        $script:failed += $File
+        Write-Warning "Could not back up $File. $($_.Exception.Message)"
+    }
 }
 
-Get-CimInstance Win32_Service | Select-Object Name, DisplayName, StartMode, DelayedAutoStart, State, PathName |
-    Export-Csv -LiteralPath (Join-Path $dir 'services.csv') -NoTypeInformation -Encoding UTF8; $done.Add('services.csv')
-try { Get-AppxPackage | Select-Object Name, PackageFullName, PackageFamilyName, Version, IsFramework, NonRemovable, InstallLocation |
-    Export-Csv -LiteralPath (Join-Path $dir 'appx-packages.csv') -NoTypeInformation -Encoding UTF8; $done.Add('appx-packages.csv') } catch { }
-Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-    Where-Object DisplayName | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate, UninstallString |
-    Export-Csv -LiteralPath (Join-Path $dir 'programs.csv') -NoTypeInformation -Encoding UTF8; $done.Add('programs.csv')
-try { Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' } | Select-Object TaskPath, TaskName, State |
-    Export-Csv -LiteralPath (Join-Path $dir 'scheduled-tasks.csv') -NoTypeInformation -Encoding UTF8; $done.Add('scheduled-tasks.csv') } catch { }
-
-(powercfg /list) | Set-Content -LiteralPath (Join-Path $dir 'powercfg-list.txt') -Encoding UTF8
-$active = [regex]::Match((powercfg /getactivescheme | Out-String), '([0-9a-fA-F-]{36})').Groups[1].Value
-if ($active) { & powercfg /export (Join-Path $dir "powerplan-$active.pow") $active 2>$null | Out-Null; if ($LASTEXITCODE -eq 0) { $done.Add("powerplan-$active.pow") } }
-$done.Add('powercfg-list.txt')
-
-[ordered]@{ time = (Get-Date).ToString('o'); reason = $Reason; files = $done.ToArray(); activePowerPlan = $active } |
+foreach ($f in $regs.Keys) {
+    if ($Required.Count -and $f -notin $Required) { continue }
+    $key = $regs[$f] -replace '^HK(CU|LM)\\', 'HK$1:\'
+    if (!(Test-Path -LiteralPath $key)) { $absent += $f; continue }
+    Save-Export $f {
+        param($path)
+        & reg.exe export $regs[$f] $path /y 2>$null | Out-Null
+        if ($LASTEXITCODE) { throw "Registry export failed ($LASTEXITCODE)" }
+    }
+}
+Save-Export 'services.csv' {
+    param($path)
+    Get-CimInstance Win32_Service | Select-Object Name, DisplayName, StartMode, DelayedAutoStart, State, PathName |
+        Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8
+}
+Save-Export 'appx-packages.csv' {
+    param($path)
+    Get-AppxPackage | Select-Object Name, PackageFullName, PackageFamilyName, Version, IsFramework, NonRemovable, InstallLocation |
+        Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8
+}
+Save-Export 'programs.csv' {
+    param($path)
+    Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object DisplayName | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate, UninstallString |
+        Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8
+}
+Save-Export 'scheduled-tasks.csv' {
+    param($path)
+    Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' } | Select-Object TaskPath, TaskName, State |
+        Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8
+}
+Save-Export 'powercfg-list.txt' {
+    param($path)
+    powercfg /list | Set-Content -LiteralPath $path -Encoding UTF8
+    if ($LASTEXITCODE) { throw 'Cannot read plans' }
+}
+$active = $null
+if (!$Required.Count -or $Required -like 'powerplan-*') {
+    $active = [regex]::Match((powercfg /getactivescheme | Out-String), '([0-9a-fA-F-]{36})').Value
+    if (!$active -or $LASTEXITCODE) { throw 'Cannot read active plan' }
+    Save-Export "powerplan-$active.pow" {
+        param($path)
+        & powercfg /export $path $active 2>$null | Out-Null
+        if ($LASTEXITCODE) { throw 'Cannot export plan' }
+    }
+}
+[ordered]@{ time = (Get-Date).ToString('o'); reason = $Reason; files = $done.ToArray(); absent = $absent; failed = $failed; activePowerPlan = $active } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'manifest.json') -Encoding UTF8
+if ($failed.Count -or @($Required | Where-Object { $_ -notin $done -and $_ -notin $absent }).Count) {
+    throw "Incomplete backup. Review $dir\manifest.json before proceeding."
+}
 [void](Write-WMJournal @{ kind = 'backup'; path = $dir; reason = $Reason; undoable = $false })
 Write-Output "Backed up $($done.Count) items."
 Write-Output "BACKUP_DIR: $dir"

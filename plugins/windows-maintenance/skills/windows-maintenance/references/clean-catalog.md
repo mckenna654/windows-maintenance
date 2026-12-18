@@ -39,7 +39,7 @@ describe each target to the user.
 ## Review-only (listed by the audit, never cleaned by script)
 
 - **node_modules / build outputs** in dev roots (Deep mode or `-DevRoots`). The user deletes per project. `npm ci`/`pnpm install` restores them.
-- **WSL / Docker VHDX** growth. Prune inside first (`docker system df`, then a specific prune the user approves), then compact via Docker Desktop (Troubleshoot > Clean/Purge data) or `wsl --manage <distro> --set-sparse true` (WSL 2.x). Never `docker system prune -a --volumes` without listing what it removes.
+- **WSL / Docker VHDX** growth. Inspect Docker usage with `docker system df`. Only consider a specific unused cache after approval. A Docker data reset destroys local containers and images. Review WSL usage inside the distribution separately.
 - **Downloads, Videos and large personal files:** suggest the user sorts them, or point to Settings > System > Storage > Cleanup recommendations.
 - **Old display-driver packages** (`pnputil /enum-drivers /class Display`). Manual review only.
 - **Maven `.m2`, Gradle caches, cargo registry:** large but expensive to rebuild. Mention only.

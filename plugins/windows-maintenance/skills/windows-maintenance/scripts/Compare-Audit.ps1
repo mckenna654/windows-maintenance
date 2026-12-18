@@ -7,7 +7,7 @@
 #>
 [CmdletBinding()]
 param([string]$Before, [string]$After)
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'WinMaint.Common.ps1')
 $dataDir = Initialize-WMDataDir
 
@@ -17,8 +17,8 @@ if (-not $Before -or -not $After) {
     if (-not $After) { $After = $all[-1].FullName }
     if (-not $Before) { $Before = $all[-2].FullName }
 }
-$b = Get-Content -LiteralPath $Before -Raw | ConvertFrom-Json
-$a = Get-Content -LiteralPath $After -Raw | ConvertFrom-Json
+$b = Get-Content -LiteralPath $Before -Raw -Encoding UTF8 | ConvertFrom-Json
+$a = Get-Content -LiteralPath $After -Raw -Encoding UTF8 | ConvertFrom-Json
 
 $md = New-Object System.Text.StringBuilder
 function L([string]$s = '') { [void]$md.AppendLine($s) }
@@ -67,7 +67,7 @@ if ($b.services -and $a.services) {
     foreach ($s in $b.services.items) { if ($s.class -eq 'third-party-auto' -and -not $asv.ContainsKey($s.name)) { L "- $($s.displayName): $($s.startMode) -> no longer automatic" } }
     L ''
 }
-if ($b.apps -and $a.apps) {
+if ('apps' -notin $a.incomplete -and $b.apps -and $a.apps) {
     $removed = @($b.apps.appxCandidates | Where-Object { $n = $_.name; -not @($a.apps.appxCandidates | Where-Object { $_.name -eq $n }).Count })
     L "## Store apps: $($b.apps.appxInstalledCount) -> $($a.apps.appxInstalledCount)"
     foreach ($r in $removed) { L "- Removed: $($r.label) ($($r.name))" }
@@ -81,18 +81,25 @@ if ($b.gaming -and $a.gaming) {
 }
 
 # Only compare findings from sections both audits ran; otherwise "not checked" would look "resolved".
-$areaSection = @{ updates = 'drivers'; network = 'gaming' }
-$common = @($b.sections | Where-Object { @($a.sections) -contains $_ })
-$inScope = { param($f) $sec = if ($areaSection.ContainsKey($f.area)) { $areaSection[$f.area] } else { $f.area }; ($common -contains $sec) -or ($f.area -eq 'security' -and ($common -contains 'gaming')) }
-$bf = @($b.findings | Where-Object { & $inScope $_ }); $af = @($a.findings | Where-Object { & $inScope $_ })
+$common = @($b.sections | Where-Object {
+    $_ -in $a.sections -and $_ -notin $a.incomplete -and $_ -notin $b.incomplete -and
+    $null -ne $a.$_ -and $null -ne $b.$_ -and $a.schemaVersion -eq 2 -and $b.schemaVersion -eq 2
+})
+$bf = @($b.findings | Where-Object { $_.section -in $common })
+$af = @($a.findings | Where-Object { $_.section -in $common })
 $sev = { param($x) @{ high = @($x | Where-Object severity -eq 'high').Count; medium = @($x | Where-Object severity -eq 'medium').Count; total = @($x).Count } }
 $sb = & $sev $bf; $sa = & $sev $af
 L "## Findings in sections both audits checked ($($common -join ', ')): $($sb.total) -> $($sa.total) (high $($sb.high) -> $($sa.high), medium $($sb.medium) -> $($sa.medium))"
-$aTitles = @($af | ForEach-Object title); $bTitles = @($bf | ForEach-Object title)
-foreach ($f in $bf | Where-Object { $aTitles -notcontains $_.title }) { L "- Resolved: $($f.title)" }
-foreach ($f in $af | Where-Object { $bTitles -notcontains $_.title }) { L "- New/changed: $($f.title)" }
-$skipped = @($b.sections | Where-Object { @($a.sections) -notcontains $_ })
-if ($skipped.Count) { L "- Not re-checked in the after audit: $($skipped -join ', ') (their findings still stand)" }
+$newById = @{}
+foreach ($f in $af) { $newById[$f.checkId] = $f }
+foreach ($f in $bf) {
+    $now = $newById[$f.checkId]
+    if (!$now) { L "- No longer detected: $($f.title)" }
+    elseif ($now.title -ne $f.title -or $now.severity -ne $f.severity) { L "- Still present: $($f.title) -> $($now.title)" }
+}
+foreach ($f in $af | Where-Object { $_.checkId -notin $bf.checkId }) { L "- New: $($f.title)" }
+$skipped = @($b.sections | Where-Object { $_ -notin $common })
+if ($skipped.Count) { L "- Not comparable (missing, incomplete or legacy): $($skipped -join ', ')" }
 L ''
 
 $from = [datetime]$b.finishedAt; $to = [datetime]$a.startedAt
