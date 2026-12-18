@@ -15,8 +15,12 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Audit', 'Clean', 'Debloat', 'Optimise', 'Optimize', 'Deep')]
+    [ValidateSet('Audit', 'Clean', 'Debloat', 'Optimise', 'Optimize', 'Deep', 'Ready', 'Explore', 'Streaming')]
     [string]$Mode = 'Audit',
+    [ValidateSet('General','Gaming','Developer','Streaming','Laptop')]
+    [string]$Profile = 'General',
+    [switch]$Privacy,
+    [string[]]$ExploreRoots = @(),
     [string]$Label = '',
     [string[]]$DevRoots = @(),
     [ValidateRange(1, 15)][int]$SampleSeconds = 3,
@@ -26,9 +30,14 @@ param(
 
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'WinMaint.Common.ps1')
+. (Join-Path $PSScriptRoot 'WinMaint.Diagnostics.ps1')
+. (Join-Path $PSScriptRoot 'WinMaint.Dashboard.ps1')
 if ($Mode -eq 'Optimize') { $Mode = 'Optimise' }
 
 $sectionsByMode = @{
+    Ready    = @('system','performance','gaming','health')
+    Streaming = @('system','performance','gaming','streaming','health')
+    Explore  = @('system','storage','explorer')
     Audit    = @('system', 'storage', 'cleanup', 'startup', 'services', 'apps', 'performance', 'gaming', 'drivers', 'health', 'security', 'dev')
     Deep     = @('system', 'storage', 'cleanup', 'startup', 'services', 'apps', 'performance', 'gaming', 'drivers', 'health', 'security', 'dev', 'deep')
     Clean    = @('system', 'storage', 'health', 'cleanup', 'dev')
@@ -36,6 +45,13 @@ $sectionsByMode = @{
     Optimise = @('system', 'storage', 'performance', 'gaming', 'drivers', 'health', 'security')
 }
 $sections = $sectionsByMode[$Mode]
+if ($Mode -eq 'Deep') { $sections += 'explorer' }
+if ($Mode -in 'Audit','Deep','Optimise','Ready','Streaming') {
+    if ($Profile -eq 'Laptop') { $sections += 'laptop' }
+    if ($Profile -eq 'Streaming' -or $Mode -eq 'Deep') { $sections += 'streaming' }
+    if ($Profile -eq 'Developer') { $sections += 'dev' }
+}
+$sections = @($sections | Select-Object -Unique)
 $isAdmin = Test-WMAdmin
 $started = Get-Date
 $findings = New-Object System.Collections.Generic.List[object]
@@ -44,6 +60,7 @@ $audit = [ordered]@{
     incomplete = @()
     tool          = 'windows-maintenance'
     mode          = $Mode
+    profile       = $Profile
     label         = $Label
     startedAt     = $started.ToString('o')
     elevated      = $isAdmin
@@ -591,6 +608,7 @@ Invoke-Section 'health' {
     $out.diskEvents = $disk.Count
     $crashGroups = @($appCrash | ForEach-Object { if ($_.Properties.Count) { $_.Properties[0].Value } } | Group-Object | Sort-Object Count -Descending | Select-Object -First 10 | ForEach-Object { [ordered]@{ app = $_.Name; count = $_.Count } })
     $out.appCrashes = $crashGroups
+    $out.appCrashCount = $appCrash.Count
     $out.appHangs = $appHang.Count
     $topErrors = Get-EventCount @{ LogName = 'System'; Level = @(1, 2); StartTime = $since } 2000
     $out.topSystemErrors = @($topErrors | Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Object -First 10 | ForEach-Object { [ordered]@{ source = $_.Name; count = $_.Count; lastMessage = (($_.Group[0].Message -split "`n")[0]) } })
@@ -659,7 +677,7 @@ Invoke-Section 'dev' {
     $defaults = @('Documents\Claude Code', 'source', 'Projects', 'repos', 'dev', 'code', 'Documents\GitHub') | ForEach-Object { Join-Path $env:USERPROFILE $_ }
     $roots = @(@($defaults) + @($DevRoots) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
     $out.devRoots = $roots
-    if ($Mode -eq 'Deep' -or $DevRoots.Count) {
+    if ($Mode -eq 'Deep' -or $Profile -eq 'Developer' -or $DevRoots.Count) {
         $nm = New-Object System.Collections.Generic.List[object]
         foreach ($r in $roots) {
             foreach ($d in [WinMaint.Fs]::FindDirs($r, 'node_modules', 5, 30)) {
@@ -699,6 +717,47 @@ Invoke-Section 'deep' {
     $out
 }
 
+Invoke-Section 'streaming' {
+    if (!$audit.gaming) { throw 'Gaming checks are unavailable' }
+    $stream = Get-WMStreaming $audit.gaming
+    if (!$stream.hostRunning -and ($Profile -eq 'Streaming' -or $Mode -eq 'Streaming')) {
+        Add-Finding 'host-idle' 'medium' 'streaming' 'No running Sunshine or Apollo host detected' 'Moonlight clients do not need a local host.' 'If this PC hosts your stream, check that the host is running before connecting.'
+    }
+    if (!$stream.links.Count) { $audit.incomplete += 'streaming' }
+    $stream
+}
+
+Invoke-Section 'laptop' {
+    $packs = @(Get-CimInstance Win32_Battery)
+    $summary = @($packs | ForEach-Object { "Charge $($_.EstimatedChargeRemaining)% | Battery status code $($_.BatteryStatus)" })
+    if (!$packs.Count) { $summary = @('No battery reported') }
+    foreach ($pack in $packs) {
+        if ($pack.EstimatedChargeRemaining -lt 20 -and $pack.BatteryStatus -eq 1) {
+            Add-Finding 'battery-low' 'medium' 'laptop' 'Battery below 20% while discharging' 'Running on battery.' 'Connect mains power before lengthy maintenance.'
+        }
+    }
+    [ordered]@{ summary=$summary }
+}
+
+Invoke-Section 'explorer' {
+    $roots = $ExploreRoots
+    if (!$roots.Count) { $roots = @('Downloads','Desktop','Videos','Documents' | ForEach-Object { Join-Path $env:USERPROFILE $_ }) }
+    $scan = Get-WMExplorer $roots
+    $scan.leftovers = @()
+    foreach ($entry in Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue) {
+        $location = "$($entry.InstallLocation)".Trim('"')
+        if (!$entry.DisplayName -or $location -notmatch '^[A-Za-z]:\\.' -or $location -match '%') { continue }
+        if ([WinMaint.Fs]::SafePath([IO.Path]::GetDirectoryName($location.TrimEnd('\'))) -and !(Test-Path -LiteralPath $location)) {
+            $scan.leftovers += "$($entry.DisplayName) | Missing installation folder $location (verify in Installed apps)"
+        }
+    }
+    $scan
+}
+
+if ($Mode -in 'Ready','Streaming' -or ($Profile -in 'Gaming','Streaming' -and $audit.performance)) {
+    $audit.readiness = @(Get-WMReadiness $audit)
+}
+
 # ============================================================ output
 $audit.findings = @($findings | Sort-Object @{ Expression = { @{ high = 0; medium = 1; low = 2; info = 3 }[$_.severity] } }, area)
 $audit.finishedAt = (Get-Date).ToString('o')
@@ -707,9 +766,19 @@ $audit.driveFree = Get-WMDriveFree
 
 $dataDir = Initialize-WMDataDir
 $stamp = Get-WMTimestamp
+$reports = Join-Path $dataDir 'reports'
+if ($Privacy) {
+    $sharePath = Join-Path $reports "share-$stamp.html"
+    New-WMDashboard $audit @() -Privacy | Set-Content -LiteralPath $sharePath -Encoding UTF8 -ErrorAction Stop
+    Write-Output "SHARE_HTML: $sharePath"
+    return
+}
+$history = @(Get-WMHistory $audit $reports)
 $base = "audit-$stamp-$($Mode.ToLower())$(if ($Label) { '-' + ($Label -replace '[^\w-]', '') })"
 $jsonPath = Join-Path $dataDir "reports\$base.json"
 $mdPath = Join-Path $dataDir "reports\$base.md"
+$htmlPath = Join-Path $reports "$base.html"
+New-WMDashboard $audit $history | Set-Content -LiteralPath $htmlPath -Encoding UTF8 -ErrorAction Stop
 $audit | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
 
 # ---------- markdown
@@ -735,7 +804,7 @@ if (@($audit.findings).Count) {
     L '| Severity | Area | Finding | Detail | Recommendation |'
     L '|---|---|---|---|---|'
     foreach ($f in $audit.findings) { L "| $($f.severity) | $($f.area) | $(Esc $f.title) | $(Esc $f.detail) | $(Esc $f.recommendation) |" }
-} else { L 'No issues found in the selected sections.' }
+} else { L 'No issues found in completed checks.' }
 L ''
 if ($audit.storage) {
     L '## Storage'
@@ -830,7 +899,7 @@ if ($audit.drivers) {
     if ($d.wingetUpgrades) { L ''; L '```'; foreach ($w in $d.wingetUpgrades) { L $w }; L '```' }
     L ''
 }
-if ($audit.health) {
+if ($audit.health -and 'health' -notin $audit.incomplete) {
     $h = $audit.health
     L '## Health (last 14 days)'
     L "- Blue screens: $($h.bugChecks.Count); unexpected shutdowns: $($h.unexpectedShutdowns); WHEA: $($h.wheaEvents); GPU timeouts: $($h.gpuDriverTimeouts); disk warnings: $($h.diskEvents); app hangs: $($h.appHangs)"
@@ -861,10 +930,28 @@ if ($audit.deep) {
     if ($audit.deep.note) { L "- $($audit.deep.note)" }
     L ''
 }
+L "Profile: $Profile"
+if ($audit.readiness) { L '## Before you play'; foreach ($item in $audit.readiness) { L "- $(Esc $item)" } }
+if ($audit.laptop) { L '## Battery'; foreach ($line in $audit.laptop.summary) { L "- $(Esc $line)" } }
+if ($audit.streaming) {
+    L '## Streaming'
+    foreach ($item in ($audit.streaming.apps + $audit.streaming.links + $audit.streaming.displays)) { L "- $(Esc $item)" }
+    if (!$audit.streaming.displays.Count) { L 'No virtual display detected.' }
+}
+if ($audit.explorer) {
+    L '## Storage explorer (manual review only)'
+    L "Partial scan: $($audit.explorer.partial). Duplicate candidates match by name and size only."
+    foreach ($item in $audit.explorer.largest) { L "- $(Format-WMBytes $item.bytes) | $(Esc $item.path)" }
+    foreach ($item in $audit.explorer.duplicates) { L "- Possible duplicates | $(Esc ($item.paths -join ' / '))" }
+    foreach ($item in $audit.explorer.oldInstallers) { L "- Older installer | $(Esc $item.path)" }
+    foreach ($item in $audit.explorer.leftovers) { L "- $(Esc $item)" }
+}
+if ($audit.incomplete.Count) { L "Incomplete sections: $(($audit.incomplete | Select-Object -Unique) -join ', ')" }
 if ($audit.errors.Count) { L '## Audit errors'; foreach ($e in $audit.errors) { L "- $e" }; L '' }
 L "Snapshot: ``$jsonPath``"
 $md.ToString() | Set-Content -LiteralPath $mdPath -Encoding UTF8
 
 if (-not $Quiet) { Write-Host '' ; Write-Output $md.ToString() }
+Write-Output "AUDIT_HTML: $htmlPath"
 Write-Output "AUDIT_JSON: $jsonPath"
 Write-Output "AUDIT_MD: $mdPath"

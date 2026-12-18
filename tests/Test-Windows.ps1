@@ -76,6 +76,41 @@ try {
     $fixture | ConvertTo-Json -Depth 6 | Set-Content "$work/a.json"
     $report = & "$scripts/Compare-Audit.ps1" -Before "$work/b.json" -After "$work/a.json" | Out-String
     Assert-True ($report -notmatch 'No longer detected' -and $report -match 'Not comparable') 'Incomplete comparison'
+    . "$scripts/WinMaint.Diagnostics.ps1"
+    . "$scripts/WinMaint.Dashboard.ps1"
+    foreach ($dir in 'one','two') {
+        $file = New-Item -ItemType File -Path "$tmp/$dir/setup.exe" -Force
+        $handle = $file.OpenWrite()
+        $handle.SetLength(11MB)
+        $handle.Dispose()
+        [IO.File]::SetLastWriteTimeUtc($file.FullName,[datetime]::UtcNow.AddDays(-100))
+    }
+    $scan = Get-WMExplorer @($tmp)
+    Assert-True ($scan.duplicates.Count -eq 1 -and $scan.oldInstallers.Count -eq 2 -and $scan.largest.Count -ge 2) 'Explorer'
+    $fixture.findings = @(@{severity='high';title='<script>private-machine</script>';detail='C:\Users\private-user';area='health'})
+    $fixture.profile = 'General'
+    $fixture.mode = 'Audit'
+    $fixture.explorer = $scan
+    $full = New-WMDashboard $fixture @($fixture)
+    Assert-True ($full.Contains('&lt;script&gt;') -and !$full.Contains('<script>') -and $full.Contains('setup.exe')) 'HTML encoding'
+    $share = New-WMDashboard $fixture @() -Privacy
+    Assert-True ($share -notmatch 'private-|Users|setup.exe' -and $share.Contains('<strong>1</strong>')) 'Privacy'
+    if ($win) {
+        # Use a disposable profile and a standard read-only audit. No reports leave the runner.
+        Remove-Item Function:\Get-CimInstance,Function:\powercfg,Function:\Get-WinEvent
+        foreach ($mode in 'Explore','Ready','Streaming','Audit','Clean') {
+            $out = & "$scripts/Invoke-Audit.ps1" -Mode $mode -ExploreRoots $tmp -Quiet -SampleSeconds 1
+            $file = ($out | Where-Object { $_ -like 'AUDIT_JSON:*' }) -replace '^AUDIT_JSON: ',''
+            Assert-True ($file -and (Test-Path $file)) "No snapshot in $mode"
+            $snapshot = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($section in $snapshot.sections) {
+                if ($null -eq $snapshot.$section) { throw "Section $section failed in $mode. $($snapshot.errors -join ' / ')" }
+            }
+            if ($mode -eq 'Explore') { Assert-True ($snapshot.explorer.duplicates.Count -eq 1) 'Explorer snapshot' }
+        }
+        $out = & "$scripts/Invoke-Audit.ps1" -Mode Explore -ExploreRoots $tmp -Quiet -Privacy
+        Assert-True ($out -like 'SHARE_HTML:*' -and $out -notlike '*AUDIT_JSON:*') 'Share-only export'
+    }
     Write-Output "Checks passed on $($PSVersionTable.PSVersion) (Windows = $win)"
 } finally {
     $env:LOCALAPPDATA = $oldLocal
