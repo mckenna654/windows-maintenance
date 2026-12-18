@@ -18,5 +18,5 @@ jobs:
         with:
           persist-credentials: false
       - name: Check syntax and run isolated tests
-        shell: ${{ matrix.shell }}
-        run: ./tests/Test-Windows.ps1
+        shell: pwsh
+        run: ${{ matrix.shell }} -NoProfile -NonInteractive -File ./tests/Test-Windows.ps1
