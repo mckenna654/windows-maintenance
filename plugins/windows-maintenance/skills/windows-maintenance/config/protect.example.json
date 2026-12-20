@@ -1,0 +1,7 @@
+{
+  "paths": ["D:\\Work"],
+  "targets": ["steam-logs"],
+  "startup": ["Example Launcher"],
+  "services": ["ExampleService"],
+  "apps": ["Example.PublisherApp"]
+}

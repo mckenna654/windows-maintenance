@@ -1,6 +1,16 @@
 # Handoff
 
-## Status (2026-11-24)
+## Maintenance upgrade (codex/maintenance-upgrade)
+
+The branch addresses the review in PR #1. Cleanup checks redirected folders, user exclusions and recent crash history. Changes require a verified backup and record the previous state before execution. Undo verifies the result. Reports compare stable finding IDs and flag incomplete checks.
+
+Normal audits now produce a local HTML dashboard with recent history. Share mode produces only a counts-only summary. New modes cover gaming readiness, streaming and storage exploration. Five profiles, personal exclusions and opt-in monthly read-only checks are described in the README.
+
+GitHub Actions [passed on Windows PowerShell 5.1 and PowerShell 7](https://github.com/mckenna654/windows-maintenance/actions/runs/50390337311) at 334a351. Tests cover read-only audits, simulated failures, disposable cleanup folders, the dashboard, privacy and schedule previews. Local PowerShell 7.7.1 tests passed on macOS.
+
+Next, verify task registration, notifications, live configuration changes and undo on a disposable Windows machine. Check the elevated Deep run, real gaming hardware and streaming hosts separately. No task was installed on a personal PC. Enabling the schedule again refreshes its retained scripts after an update.
+
+## Earlier status (2026-11-24)
 
 - The repo is a Claude Code **plugin marketplace** (`.claude-plugin/marketplace.json`) containing one plugin, `windows-maintenance`. The skill lives at `plugins/windows-maintenance/skills/windows-maintenance/`.
 - Install: `claude plugin marketplace add mckenna654/windows-maintenance`, then `claude plugin install windows-maintenance@windows-maintenance`. Command: `/windows-maintenance:windows-maintenance`.
@@ -32,6 +42,6 @@
 
 ## Known issues / next steps
 
-- The npm-cache estimate uses the whole cache size, but `npm cache verify` only removes unreferenced data. Consider reporting it as an upper bound.
+- The upgrade excludes uncertain npm cache recovery from totals.
 - DISM and pnputil parsing assumes English output.
 - Optional: add a 512 px+ PNG icon at `plugins/windows-maintenance/.claude-plugin/icon.png` if the plugin is ever submitted to the official directory.

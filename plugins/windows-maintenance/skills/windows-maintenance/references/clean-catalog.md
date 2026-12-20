@@ -47,5 +47,5 @@ describe each target to the user.
 ## Measurement notes
 
 - Estimates are logical sizes of files passing the age filter and exclusions. Real recovery is lower when files are locked.
-- `measurement incomplete (needs admin)` means system folders couldn't be read. Re-run the audit elevated for exact figures.
+- `measurement incomplete` can indicate access restrictions, redirects or a timeout. Keep unmeasured files out of confirmed totals.
 - The clean result records both the sum of deleted file sizes and the drive free-space delta. Report both. They differ because of concurrent writes, compression and cluster slack.

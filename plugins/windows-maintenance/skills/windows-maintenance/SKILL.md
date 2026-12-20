@@ -1,7 +1,7 @@
 ---
 name: windows-maintenance
-description: Clean, diagnose and optimise a Windows 11 gaming + development PC safely. Modes - audit (read-only analysis), clean (temp/cache/leftover files), debloat (unneeded apps, startup items, services), optimise (gaming performance, drivers, power, resources), deep (everything plus a maintenance plan). Use when the user runs /windows-maintenance:windows-maintenance (or /windows-maintenance), or asks to clean up, speed up, debloat, tune, health-check or free disk space on their Windows PC. Always audits read-only first, estimates recoverable space, and changes nothing without explicit approval.
-argument-hint: "[audit|clean|debloat|optimise|deep]"
+description: Clean, diagnose and optimise a Windows 11 gaming + development PC safely. Modes - audit (read-only analysis), clean (temp/cache/leftover files), debloat (unneeded apps, startup items, services), optimise (gaming performance, drivers, power, resources), deep (everything plus a maintenance plan), ready (pre-game), streaming (host and client), explore (storage review), share (anonymous counts), schedule (opt-in monthly audits). Use when the user runs /windows-maintenance:windows-maintenance (or /windows-maintenance), or asks to clean up, speed up, debloat, tune, health-check or free disk space on their Windows PC. Always audits read-only first, estimates recoverable space, and changes nothing without explicit approval.
+argument-hint: "[audit|clean|debloat|optimise|deep|ready|streaming|explore|share|schedule] [profile]"
 ---
 
 # Windows maintenance
@@ -21,7 +21,7 @@ Requested mode: **$ARGUMENTS** (empty means `audit`).
 5. **Preserve gaming and streaming.** Steam, Xbox app / Game Pass / Gaming Services / Game Bar, Microsoft Store, AMD Adrenalin and chipset services (including `amd3dvcacheSvc`), Moonlight, Sunshine/Apollo, Parsec, OBS, virtual display drivers, Tailscale/ZeroTier and every anti-cheat (EAC, BattlEye, Vanguard, FACEIT, EA AC, XIGNCODE, etc.) are protected. Scripts refuse to touch them.
 6. **Never weaken security.** Do not disable or reconfigure Defender, Firewall, SmartScreen, UAC, Secure Boot, TPM, BitLocker, VBS/Memory Integrity, Windows Update or Smart App Control. Report their state only. If one is off, recommend turning it back on.
 7. **No speculative tweaks.** Only apply changes that are documented, measurable and reversible (see `references/optimise-guide.md`). Never apply registry "performance" hacks, network/Nagle tweaks, timer/HPET/bcdedit changes, mitigation disabling, service mass-disabling, or tweak packs.
-8. **Back up first.** Before any configuration change run `Backup-State.ps1`. Before system-level changes (services, Appx removal, HKLM startup, DISM, power plan) also create a restore point with `New-RestorePoint.ps1` (elevated).
+8. **Back up first.** Before any maintenance configuration change run `Backup-State.ps1`. Before system-level changes (services, Appx removal, HKLM startup, DISM, power plan) also create a restore point with `New-RestorePoint.ps1` (elevated).
 9. **Third-party scripts.** Never run `irm ... | iex` or any downloaded script. If the user wants an external tool (e.g. WinUtil, Win11Debloat), download it into a new empty folder and read the whole script. Report exactly what it would change and pin the commit/version. Run it only after explicit approval, and never as a shortcut around these rules.
 10. **Report honestly.** Show the before-and-after report. Name what was skipped, what failed, and what needs a restart. Never claim space was freed without the measured numbers.
 
@@ -70,17 +70,37 @@ The elevated window's output is not captured. Afterwards read the result from th
 
 ## Workflow (all modes)
 
-1. **Assess.** Run `Invoke-Audit.ps1 -Mode <mode> -Label before`. Read the Markdown it prints. Open the JSON only for detail.
+1. **Assess.** For share-only requests use the privacy workflow below. Otherwise run `Invoke-Audit.ps1 -Mode <mode> -Label before`. Read the Markdown it prints. Open the JSON only for detail.
 2. **Report and plan.** Synthesise; don't paste the whole report. Use the "Report format" below. Group proposed actions:
-   - **A. Safe and reversible**: tier-1 cleanup, disabling optional startup items, switching to Balanced, enabling Game Mode.
+   - **A. Low impact (cleanup is permanent)**: tier-1 cleanup, disabling optional startup items, switching to Balanced, enabling Game Mode.
    - **B. Has a cost or needs admin**: tier-2 cleanup, services → Manual, Appx removal, DISM component cleanup.
    - **C. Your decision / manual only**: Recycle Bin, Downloads, node_modules, WSL/Docker disk compaction, BIOS (EXPO/XMP), hardware, uninstalling desktop programs, anything protected.
 3. **Ask.** Request explicit approval per group or item. Stop and wait. Do not assume consent.
-4. **Protect.** Run `Backup-State.ps1`. If any approved item is system-level, create a restore point (elevated). If System Protection is off, ask before using `-EnableSystemProtection`.
+4. **Protect.** Run `Backup-State.ps1`. Stop on a failed export or an unverified restore point. If any approved item is system-level, create a restore point (elevated). If System Protection is off, ask before using `-EnableSystemProtection`.
 5. **Execute.** Run the dry run first (no `-Execute`) and confirm it matches what was approved. Then execute exactly the approved items. Never force-close apps. If a target reports `skipped-app-open`, ask the user to close the app and re-run that target.
 6. **Verify and report.** Run `Invoke-Audit.ps1 -Mode <mode> -Label after`, then `Compare-Audit.ps1`. Present the before-and-after report (freed space per drive, items changed, findings resolved, anything skipped/failed, restart needed). Mention `Undo-Change.ps1 -List` for rollback.
 
 ## Modes
+
+### Reports and profiles
+
+Use the same profile and mode for both snapshots. Pass `-Profile General` by default, `Gaming` for pre-game checks, `Developer` for project scans, `Streaming` for host checks or `Laptop` for battery information. Include the `AUDIT_HTML` path in the local summary. The dashboard includes up to eight matching snapshots. Use the exact JSON paths with `Compare-Audit.ps1 -Before ... -After ...`. Never infer that a missing or incomplete check is fixed.
+
+### ready, streaming and explore
+
+These modes are read-only. Use `-Mode Ready` before gaming, `-Mode Streaming` for host processes, virtual displays and adapter speeds, or `-Mode Explore` to review folder sizes, older installers, missing install folders and possible duplicates. Treat a name and size match as a lead only. Never delete candidates. Network link speed does not measure stream latency. No virtual display is needed when using a physical display.
+
+### share
+
+For a share request run `Invoke-Audit.ps1 -Mode Audit -Privacy` alone. It emits `SHARE_HTML` with counts only. Give the user that HTML file. Keep the output path, JSON, normal dashboards, backups and Markdown private. Do not send anything externally. Do not use a counts-only report to authorise changes.
+
+### schedule
+
+After a read-only assessment, use `Set-AuditSchedule.ps1 -Action Status`. Preview `-Action Enable -Profile General -Hour 18` or `-Action Disable`, explain that it runs on day one of the month in local time while signed in, and ask before adding `-Execute`. Never schedule cleanup, changes or elevated tasks. Enabling again refreshes the scheduled copy after updates.
+
+### Local exclusions
+
+Respect `%LOCALAPPDATA%\WindowsMaintenance\protect.json`. See the example in `config/protect.example.json`. Only add exact names or paths the user requests. Preserve existing entries. Never remove an exclusion to make a refused operation succeed.
 
 ### audit (default)
 Run the read-only audit (`-Mode Audit`), then present the report and a prioritised recommendation list. Make no changes. Offer the relevant follow-up mode(s).
@@ -88,7 +108,7 @@ Run the read-only audit (`-Mode Audit`), then present the report and a prioritis
 ### clean
 `Invoke-Audit.ps1 -Mode Clean` measures every target in `config/clean-targets.json`. Present:
 - Tier totals, and a table of targets above about 50 MB with size, tier and any "close X first" or "needs admin" notes.
-- Tier 1: regenerable temp, caches, logs, crash reports. Offer as one group.
+- Tier 1: temporary files, caches and eligible logs. File deletion is permanent. Keep diagnostic files when crash history is unavailable or recent crashes were found. Offer as one group.
 - Tier 2: explain the cost first. Shader caches cause first-launch stutter. Diagnostic dumps destroy crash evidence: check the health section for BSODs/TDRs. Installer leftovers lose the offline reinstall copy. Steam web cache may sign out web views. A full Yarn/npm clean means re-downloads. Component store cleanup is slow.
 - Tier 3: report only. The Recycle Bin is the user's deleted files and needs its own explicit yes plus `-AllowTier3`. Windows.old and the Windows Update cache: point to Settings > System > Storage > Temporary files. Hibernation file and page file: never.
 - Dev: package caches via their own tools (`npm cache verify`, `pip cache purge`, `pnpm store prune`, …). node_modules and build outputs in projects are **review-only**: list them, and let the user delete per project.
