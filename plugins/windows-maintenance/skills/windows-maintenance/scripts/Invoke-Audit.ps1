@@ -15,8 +15,12 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Audit', 'Clean', 'Debloat', 'Optimise', 'Optimize', 'Deep')]
+    [ValidateSet('Audit', 'Clean', 'Debloat', 'Optimise', 'Optimize', 'Deep', 'Ready', 'Explore', 'Streaming')]
     [string]$Mode = 'Audit',
+    [ValidateSet('General','Gaming','Developer','Streaming','Laptop')]
+    [string]$Profile = 'General',
+    [switch]$Privacy,
+    [string[]]$ExploreRoots = @(),
     [string]$Label = '',
     [string[]]$DevRoots = @(),
     [ValidateRange(1, 15)][int]$SampleSeconds = 3,
@@ -26,23 +30,37 @@ param(
 
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'WinMaint.Common.ps1')
+. (Join-Path $PSScriptRoot 'WinMaint.Diagnostics.ps1')
+. (Join-Path $PSScriptRoot 'WinMaint.Dashboard.ps1')
 if ($Mode -eq 'Optimize') { $Mode = 'Optimise' }
 
 $sectionsByMode = @{
+    Ready    = @('system','performance','gaming','health')
+    Streaming = @('system','performance','gaming','streaming','health')
+    Explore  = @('system','storage','explorer')
     Audit    = @('system', 'storage', 'cleanup', 'startup', 'services', 'apps', 'performance', 'gaming', 'drivers', 'health', 'security', 'dev')
     Deep     = @('system', 'storage', 'cleanup', 'startup', 'services', 'apps', 'performance', 'gaming', 'drivers', 'health', 'security', 'dev', 'deep')
-    Clean    = @('system', 'storage', 'cleanup', 'dev')
+    Clean    = @('system', 'storage', 'health', 'cleanup', 'dev')
     Debloat  = @('system', 'startup', 'services', 'apps', 'performance')
     Optimise = @('system', 'storage', 'performance', 'gaming', 'drivers', 'health', 'security')
 }
 $sections = $sectionsByMode[$Mode]
+if ($Mode -eq 'Deep') { $sections += 'explorer' }
+if ($Mode -in 'Audit','Deep','Optimise','Ready','Streaming') {
+    if ($Profile -eq 'Laptop') { $sections += 'laptop' }
+    if ($Profile -eq 'Streaming' -or $Mode -eq 'Deep') { $sections += 'streaming' }
+    if ($Profile -eq 'Developer') { $sections += 'dev' }
+}
+$sections = @($sections | Select-Object -Unique)
 $isAdmin = Test-WMAdmin
 $started = Get-Date
 $findings = New-Object System.Collections.Generic.List[object]
 $audit = [ordered]@{
-    schemaVersion = 1
+    schemaVersion = 2
+    incomplete = @()
     tool          = 'windows-maintenance'
     mode          = $Mode
+    profile       = $Profile
     label         = $Label
     startedAt     = $started.ToString('o')
     elevated      = $isAdmin
@@ -51,20 +69,24 @@ $audit = [ordered]@{
     errors        = @()
 }
 
-function Add-Finding([string]$Severity, [string]$Area, [string]$Title, [string]$Detail, [string]$Recommendation) {
-    $findings.Add([pscustomobject]@{ severity = $Severity; area = $Area; title = $Title; detail = $Detail; recommendation = $Recommendation })
+function Add-Finding([string]$CheckId, [string]$Severity, [string]$Area, [string]$Title, [string]$Detail, [string]$Recommendation) {
+    $findings.Add([pscustomobject]@{ checkId = $CheckId; section = $script:currentSection; severity = $Severity; area = $Area; title = $Title; detail = $Detail; recommendation = $Recommendation })
 }
 function Invoke-Section([string]$Name, [scriptblock]$Body) {
     if ($sections -notcontains $Name) { return }
     if (-not $Quiet) { Write-Host "  - $Name" -ForegroundColor DarkGray }
-    try { $audit[$Name] = & $Body }
-    catch { $audit.errors += "$Name : $($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber): $("$($_.InvocationInfo.Line)".Trim())"; $audit[$Name] = $null }
+    $script:currentSection = $Name
+    try { $ErrorActionPreference = 'Stop'; $audit[$Name] = & $Body }
+    catch { $audit.incomplete += $Name; $audit.errors += "$Name : $($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber): $("$($_.InvocationInfo.Line)".Trim())"; $audit[$Name] = $null }
 }
 function Get-RegValue([string]$Path, [string]$Name) {
     try { return (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
 }
 function Get-EventCount([hashtable]$Filter, [int]$Max = 500) {
-    try { return @(Get-WinEvent -FilterHashtable $Filter -MaxEvents $Max -ErrorAction Stop) } catch { return @() }
+    try { return @(Get-WinEvent -FilterHashtable $Filter -MaxEvents $Max -ErrorAction Stop) } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $audit.incomplete += 'health'; $audit.errors += "Event history unavailable for $($Filter.ProviderName)" }
+        return @()
+    }
 }
 
 if (-not $Quiet) { Write-Host "windows-maintenance audit ($Mode, read-only)$(if ($isAdmin) { ' [elevated]' } else { ' [standard user]' })" -ForegroundColor Cyan }
@@ -103,7 +125,7 @@ Invoke-Section 'storage' {
     $partMap = @{}
     try { foreach ($p in Get-Partition -ErrorAction Stop | Where-Object DriveLetter) { $partMap["$($p.DriveLetter):"] = $p.DiskNumber } } catch { }
     $phys = @()
-    try { $phys = @(Get-PhysicalDisk -ErrorAction Stop) } catch { }
+    try { $phys = @(Get-PhysicalDisk -ErrorAction Stop) } catch { $audit.incomplete += 'storage' }
     $physByNum = @{}
     foreach ($d in $phys) { $physByNum["$($d.DeviceId)"] = $d }
 
@@ -111,8 +133,8 @@ Invoke-Section 'storage' {
         $pct = if ($ld.Size) { [math]::Round($ld.FreeSpace / $ld.Size * 100, 1) } else { 0 }
         $disk = $null
         if ($partMap.ContainsKey($ld.DeviceID)) { $disk = $physByNum["$($partMap[$ld.DeviceID])"] }
-        if ($pct -lt 10) { Add-Finding 'high' 'storage' "Drive $($ld.DeviceID) is $([math]::Round(100-$pct))% full" "$(Format-WMBytes $ld.FreeSpace) free of $(Format-WMBytes $ld.Size)." 'Run Clean mode; move large game libraries or projects to a drive with more space.' }
-        elseif ($pct -lt 15) { Add-Finding 'medium' 'storage' "Drive $($ld.DeviceID) has under 15% free" "$(Format-WMBytes $ld.FreeSpace) free." 'Run Clean mode to recover space.' }
+        if ($pct -lt 10) { Add-Finding "drive:$($ld.DeviceID)" 'high' 'storage' "Drive $($ld.DeviceID) is $([math]::Round(100-$pct))% full" "$(Format-WMBytes $ld.FreeSpace) free of $(Format-WMBytes $ld.Size)." 'Run Clean mode; move large game libraries or projects to a drive with more space.' }
+        elseif ($pct -lt 15) { Add-Finding "drive:$($ld.DeviceID)" 'medium' 'storage' "Drive $($ld.DeviceID) has under 15% free" "$(Format-WMBytes $ld.FreeSpace) free." 'Run Clean mode to recover space.' }
         [ordered]@{
             drive = $ld.DeviceID; label = $ld.VolumeName; fileSystem = $ld.FileSystem
             sizeBytes = [int64]$ld.Size; freeBytes = [int64]$ld.FreeSpace; freePct = $pct
@@ -125,8 +147,8 @@ Invoke-Section 'storage' {
     $disks = foreach ($d in $phys) {
         $rel = $null
         if ($isAdmin) { try { $rel = $d | Get-StorageReliabilityCounter -ErrorAction Stop } catch { } }
-        if ("$($d.HealthStatus)" -ne 'Healthy') { Add-Finding 'high' 'storage' "Disk '$($d.FriendlyName)' health is $($d.HealthStatus)" "Operational status: $($d.OperationalStatus)." 'Back up important data now and check the drive with the manufacturer tool.' }
-        if ($rel -and $rel.Wear -ge 80) { Add-Finding 'medium' 'storage' "SSD '$($d.FriendlyName)' wear at $($rel.Wear)%" 'Wear indicator from storage reliability counters.' 'Plan a replacement and keep backups current.' }
+        if ("$($d.HealthStatus)" -ne 'Healthy') { Add-Finding "disk:$($d.DeviceId)" 'high' 'storage' "Disk '$($d.FriendlyName)' health is $($d.HealthStatus)" "Operational status: $($d.OperationalStatus)." 'Back up important data now and check the drive with the manufacturer tool.' }
+        if ($rel -and $rel.Wear -ge 80) { Add-Finding "wear:$($d.DeviceId)" 'medium' 'storage' "SSD '$($d.FriendlyName)' wear at $($rel.Wear)%" 'Wear indicator from storage reliability counters.' 'Plan a replacement and keep backups current.' }
         [ordered]@{
             name = $d.FriendlyName; mediaType = "$($d.MediaType)"; busType = "$($d.BusType)"; sizeBytes = [int64]$d.Size
             health = "$($d.HealthStatus)"; operational = "$($d.OperationalStatus -join ',')"
@@ -142,7 +164,8 @@ Invoke-Section 'storage' {
         $t = (fsutil behavior query DisableDeleteNotify 2>$null | Out-String)
         if ($t -match 'NTFS DisableDeleteNotify\s*=\s*(\d)') { $trim = ($Matches[1] -eq '0') }
     } catch { }
-    if ($trim -eq $false) { Add-Finding 'medium' 'storage' 'TRIM is disabled for NTFS' 'fsutil reports DisableDeleteNotify = 1.' 'Re-enable with: fsutil behavior set DisableDeleteNotify 0 (admin). Supported Microsoft setting.' }
+    if ($null -eq $trim) { $audit.incomplete += 'storage' }
+    if ($trim -eq $false) { Add-Finding "trim" 'medium' 'storage' 'TRIM is disabled for NTFS' 'fsutil reports DisableDeleteNotify = 1.' 'Re-enable with: fsutil behavior set DisableDeleteNotify 0 (admin). Supported Microsoft setting.' }
 
     [ordered]@{ volumes = @($volumes); physicalDisks = @($disks); trimEnabled = $trim; reliabilityCountersNeedAdmin = (-not $isAdmin) }
 }
@@ -150,6 +173,7 @@ Invoke-Section 'storage' {
 # ============================================================ cleanup estimates
 Invoke-Section 'cleanup' {
     $catalog = Get-WMConfig 'clean-targets'
+    $crashStatus = Get-WMCrashStatus
     $results = foreach ($t in $catalog.targets) {
         $pathsSpec = @()
         if ($t.paths) { $pathsSpec += $t.paths }
@@ -159,8 +183,10 @@ Invoke-Section 'cleanup' {
         $inaccessible = $script:WM_Inaccessible.Count
         $minAge = if ($null -ne $t.minAgeDays) { [int]$t.minAgeDays } else { 0 }
         $total = [int64]0; $eligible = [int64]0; $files = [int64]0; $errors = 0; $trunc = $false
+        $block = Get-WMTargetBlock $t $crashStatus
         foreach ($p in $resolved) {
-            $m = Measure-WMPath $p $minAge 15
+            if ($t.method -in 'file','files-older-than' -and (Test-WMCleanRoot $p)) { $errors++; continue }
+            $m = Measure-WMPath $p $minAge 30 $t.excludeNames
             $total += $m.TotalBytes; $eligible += $m.EligibleBytes; $files += $m.FileCount; $errors += $m.Errors
             if ($m.Truncated) { $trunc = $true }
         }
@@ -175,20 +201,23 @@ Invoke-Section 'cleanup' {
         if ($t.method -eq 'tool-command') { $c = Get-Command $t.command.exe -ErrorAction SilentlyContinue; $tool = [bool]$c }
         $running = @()
         if ($t.requiresClosed) { $running = Get-WMRunningProcesses ([string[]]$t.requiresClosed) }
-        $needsAdminToMeasure = (-not $isAdmin -and ($errors -gt 0 -or $inaccessible -gt 0))
+        $needsAdminToMeasure = ($errors -gt 0 -or $inaccessible -gt 0)
+        $unknown = $t.id -in 'npm-cache','pnpm-store','uv-cache','docker-build-cache','component-store'
+        if ($unknown -or $block -or $tool -eq $false -or $running.Count) { $eligible = 0 }
+        if ($needsAdminToMeasure -or $trunc) { $audit.incomplete += 'cleanup' }
         [ordered]@{
             id = $t.id; label = $t.label; category = $t.category; tier = [int]$t.tier; scope = $t.scope; method = $t.method
             minAgeDays = $minAge; paths = @($resolved); totalBytes = $total; estimatedRecoverableBytes = $(if ($t.method -eq 'report-only') { 0 } else { $eligible })
             fileCount = $files; accessErrors = $errors; truncated = $trunc; measurementIncomplete = ($needsAdminToMeasure -or $trunc)
-            toolAvailable = $tool; blockingProcesses = @($running); note = $t.note
+            blocked = $block; recoveryUnknown = $unknown; toolAvailable = $tool; blockingProcesses = @($running); note = $t.note
         }
     }
     $results = @($results)
     $sum = { param($tier) $s = [int64]0; foreach ($r in $results) { if ($r.tier -eq $tier -and $r.method -ne 'report-only') { $s += [int64]$r.estimatedRecoverableBytes } }; $s }
     $t1 = & $sum 1; $t2 = & $sum 2; $t3 = & $sum 3
-    if ($t1 -gt 2GB) { Add-Finding 'low' 'cleanup' "About $(Format-WMBytes $t1) of low-risk temporary data" 'Temp files, caches, logs and error reports that regenerate.' 'Run Clean mode (tier 1).' }
+    if ($t1 -gt 2GB) { Add-Finding "temp" 'low' 'cleanup' "About $(Format-WMBytes $t1) of low-risk temporary data" 'Temp files, caches, logs and error reports that regenerate.' 'Run Clean mode (tier 1).' }
     $rb = $results | Where-Object { $_.id -eq 'recycle-bin' }
-    if ($rb -and $rb.totalBytes -gt 5GB) { Add-Finding 'low' 'cleanup' "Recycle Bin holds $(Format-WMBytes $rb.totalBytes)" 'These are your deleted files.' 'Review and empty it yourself, or approve it explicitly in Clean mode.' }
+    if ($rb -and $rb.totalBytes -gt 5GB) { Add-Finding "bin" 'low' 'cleanup' "Recycle Bin holds $(Format-WMBytes $rb.totalBytes)" 'These are your deleted files.' 'Review and empty it yourself, or approve it explicitly in Clean mode.' }
     [ordered]@{
         targets = $results
         estimatedTier1Bytes = $t1; estimatedTier2Bytes = $t2; reviewOnlyTier3Bytes = $t3
@@ -209,7 +238,7 @@ Invoke-Section 'startup' {
     $classify = {
         param($name, $cmd)
         $hay = "$name $cmd"
-        if (Test-WMMatchAny $hay $prot.protectedStartupPatterns) { return @('protected', $null) }
+        if ($name -in $prot.customStartup -or (Test-WMMatchAny $hay $prot.protectedStartupPatterns)) { return @('protected', $null) }
         foreach ($o in $deb.optionalStartupPatterns) { if ($hay -match $o.pattern) { return @('candidate', $o.label + $(if ($o.note) { " - $($o.note)" } else { '' })) } }
         return @('review', $null)
     }
@@ -251,12 +280,12 @@ Invoke-Section 'startup' {
             $c = & $classify $task.TaskName $cmd
             $items.Add([ordered]@{ name = $task.TaskName; source = "Task:$($task.TaskPath)"; command = $cmd; enabled = ("$($task.State)" -ne 'Disabled'); class = $c[0]; reason = $c[1]; needsAdmin = $true; triggers = ($trig -join ',') })
         }
-    } catch { }
+    } catch { $audit.incomplete += 'startup' }
     $all = $items.ToArray()
     $enabled = @($all | Where-Object { $_.enabled })
     $cands = @($enabled | Where-Object { $_.class -eq 'candidate' })
-    if ($enabled.Count -ge 15) { Add-Finding 'medium' 'startup' "$($enabled.Count) programs start at sign-in" "$($cands.Count) look optional." 'Review the candidates in Debloat mode; disabling is reversible.' }
-    elseif ($cands.Count -gt 0) { Add-Finding 'low' 'startup' "$($cands.Count) optional startup item(s)" (($cands | ForEach-Object { $_.name }) -join ', ') 'Review in Debloat mode; disabling is reversible.' }
+    if ($enabled.Count -ge 15) { Add-Finding "startup-count" 'medium' 'startup' "$($enabled.Count) programs start at sign-in" "$($cands.Count) look optional." 'Review the candidates in Debloat mode; disabling is reversible.' }
+    elseif ($cands.Count -gt 0) { Add-Finding "startup-optional" 'low' 'startup' "$($cands.Count) optional startup item(s)" (($cands | ForEach-Object { $_.name }) -join ', ') 'Review in Debloat mode; disabling is reversible.' }
     [ordered]@{ items = $all; enabledCount = $enabled.Count; candidateCount = $cands.Count }
 }
 
@@ -283,7 +312,7 @@ Invoke-Section 'services' {
     $list = @($list)
     $third = @($list | Where-Object { $_.class -eq 'third-party-auto' })
     $optOn = @($list | Where-Object { $_.class -eq 'optional-microsoft' -and $_.startMode -eq 'Auto' })
-    if ($third.Count -gt 0) { Add-Finding 'info' 'services' "$($third.Count) third-party service(s) start automatically" (($third | ForEach-Object { $_.displayName }) -join '; ') 'Review in Debloat mode. Only switch to Manual (never Disabled) and only for software you recognise and do not need at boot.' }
+    if ($third.Count -gt 0) { Add-Finding "third-party" 'info' 'services' "$($third.Count) third-party service(s) start automatically" (($third | ForEach-Object { $_.displayName }) -join '; ') 'Review in Debloat mode. Only switch to Manual (never Disabled) and only for software you recognise and do not need at boot.' }
     [ordered]@{
         totalServices = $svcs.Count
         autoStartCount = @($svcs | Where-Object StartMode -eq 'Auto').Count
@@ -298,7 +327,7 @@ Invoke-Section 'apps' {
     $prot = Get-WMProtection
     $deb = Get-WMConfig 'debloat-candidates'
     $appx = @()
-    try { $appx = @(Get-AppxPackage -ErrorAction Stop | Where-Object { -not $_.IsFramework }) } catch { }
+    try { $appx = @(Get-AppxPackage -ErrorAction Stop | Where-Object { -not $_.IsFramework }) } catch { $audit.incomplete += 'apps' }
     $appxCands = foreach ($a in $appx) {
         if (Test-WMMatchAny $a.Name $prot.protectedAppxPatterns) { continue }
         if ($a.NonRemovable) { continue }
@@ -329,8 +358,8 @@ Invoke-Section 'apps' {
         }
     }
     $suspects = @($suspects)
-    if ($appxCands.Count -gt 0) { Add-Finding 'low' 'apps' "$($appxCands.Count) preinstalled Store app(s) look removable" (($appxCands | ForEach-Object { $_.label } | Select-Object -Unique) -join ', ') 'Review in Debloat mode; removal is per-user and reinstallable from the Microsoft Store.' }
-    foreach ($s in $suspects) { Add-Finding 'medium' 'apps' "$($s.name) installed" "$($s.label). $($s.note)" 'Consider uninstalling via Settings > Apps > Installed apps.' }
+    if ($appxCands.Count -gt 0) { Add-Finding "store-apps" 'low' 'apps' "$($appxCands.Count) preinstalled Store app(s) look removable" (($appxCands | ForEach-Object { $_.label } | Select-Object -Unique) -join ', ') 'Review in Debloat mode; removal is per-user and reinstallable from the Microsoft Store.' }
+    foreach ($s in $suspects) { Add-Finding "suspect:$($s.name)" 'medium' 'apps' "$($s.name) installed" "$($s.label). $($s.note)" 'Consider uninstalling via Settings > Apps > Installed apps.' }
     [ordered]@{
         appxInstalledCount = $appx.Count
         appxCandidates = $appxCands
@@ -360,10 +389,10 @@ Invoke-Section 'performance' {
     $usedPct = [math]::Round(($totalMB - $freeMB) / $totalMB * 100, 1)
     $commitTotal = [math]::Round($os.TotalVirtualMemorySize / 1KB, 0); $commitFree = [math]::Round($os.FreeVirtualMemory / 1KB, 0)
     $pf = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue)
-    if ($usedPct -gt 85) { Add-Finding 'medium' 'performance' "Memory use is $usedPct% at idle-time sampling" "Top: $((@($topMem | Select-Object -First 3 | ForEach-Object { "$($_.name) $($_.workingSetMB) MB" })) -join ', ')" 'Close or remove heavy background apps; check the startup list.' }
+    if ($usedPct -gt 85) { Add-Finding "memory" 'medium' 'performance' "Memory use is $usedPct% at idle-time sampling" "Top: $((@($topMem | Select-Object -First 3 | ForEach-Object { "$($_.name) $($_.workingSetMB) MB" })) -join ', ')" 'Close or remove heavy background apps; check the startup list.' }
     $busy = @($topCpu | Where-Object { $_.cpuPct -ge 10 -and $_.name -notin @('Idle', 'pwsh', 'powershell', 'System') })
-    foreach ($b in $busy) { Add-Finding 'low' 'performance' "$($b.name) used $($b.cpuPct)% CPU during the sample" "Sampled over $SampleSeconds s across $lp logical processors." 'Check whether this is expected background work.' }
-    if (-not $cs.AutomaticManagedPagefile) { Add-Finding 'low' 'performance' 'Page file is manually sized' (($pf | ForEach-Object { "$($_.Name) $($_.AllocatedBaseSize) MB" }) -join '; ') 'System-managed is the safe default for gaming and compiling; only change if you have a specific reason.' }
+    foreach ($b in $busy) { Add-Finding "cpu:$($b.name)" 'low' 'performance' "$($b.name) used $($b.cpuPct)% CPU during the sample" "Sampled over $SampleSeconds s across $lp logical processors." 'Check whether this is expected background work.' }
+    if (-not $cs.AutomaticManagedPagefile) { Add-Finding "pagefile" 'low' 'performance' 'Page file is manually sized' (($pf | ForEach-Object { "$($_.Name) $($_.AllocatedBaseSize) MB" }) -join '; ') 'System-managed is the safe default for gaming and compiling; only change if you have a specific reason.' }
     [ordered]@{
         sampleSeconds = $SampleSeconds; processCount = $procs.Count
         memory = [ordered]@{ totalMB = $totalMB; availableMB = $freeMB; usedPct = $usedPct; commitLimitMB = $commitTotal; commitAvailableMB = $commitFree }
@@ -405,7 +434,7 @@ Invoke-Section 'gaming' {
     $out.gpus = @(foreach ($v in $vcs) {
         $age = if ($v.DriverDate) { [math]::Round(((Get-Date) - $v.DriverDate).TotalDays) } else { $null }
         if ($v.CurrentRefreshRate -and $v.MaxRefreshRate -and $v.CurrentRefreshRate -le 60 -and $v.MaxRefreshRate -ge 100) {
-            Add-Finding 'medium' 'gaming' "$($v.Name): display at $($v.CurrentRefreshRate) Hz, panel reports up to $($v.MaxRefreshRate) Hz" 'A high-refresh monitor running at 60 Hz is the most common free gaming win.' 'Settings > System > Display > Advanced display > Choose a refresh rate (and use DisplayPort/HDMI 2.1 cable).'
+            Add-Finding "refresh:$($v.DeviceID)" 'medium' 'gaming' "$($v.Name): display at $($v.CurrentRefreshRate) Hz, panel reports up to $($v.MaxRefreshRate) Hz" 'A high-refresh monitor running at 60 Hz is the most common free gaming win.' 'Settings > System > Display > Advanced display > Choose a refresh rate (and use DisplayPort/HDMI 2.1 cable).'
         }
         [ordered]@{ name = $v.Name; driverVersion = $v.DriverVersion; driverDate = if ($v.DriverDate) { $v.DriverDate.ToString('yyyy-MM-dd') } else { $null }; driverAgeDays = $age
                     resolution = "$($v.CurrentHorizontalResolution)x$($v.CurrentVerticalResolution)"; refreshHz = $v.CurrentRefreshRate; maxRefreshHz = $v.MaxRefreshRate; status = $v.Status }
@@ -414,13 +443,13 @@ Invoke-Section 'gaming' {
     # RAM configuration
     $sticks = @(Get-CimInstance Win32_PhysicalMemory)
     $out.memoryModules = @($sticks | ForEach-Object { [ordered]@{ slot = "$($_.BankLabel) $($_.DeviceLocator)".Trim(); sizeGB = [math]::Round($_.Capacity / 1GB); ratedMTs = $_.Speed; configuredMTs = $_.ConfiguredClockSpeed; manufacturer = "$($_.Manufacturer)".Trim(); partNumber = "$($_.PartNumber)".Trim(); type = switch ($_.SMBIOSMemoryType) { 34 { 'DDR5' } 26 { 'DDR4' } 24 { 'DDR3' } default { "$_" } } } })
-    if ($sticks.Count -eq 1) { Add-Finding 'medium' 'gaming' 'Single memory module (single-channel)' "$([math]::Round($sticks[0].Capacity/1GB)) GB in $($sticks[0].DeviceLocator)." 'A matched pair runs dual-channel, a measurable uplift in CPU-bound games. Hardware change - your call.' }
+    if ($sticks.Count -eq 1) { Add-Finding "single-dimm" 'medium' 'gaming' 'Single memory module (single-channel)' "$([math]::Round($sticks[0].Capacity/1GB)) GB in $($sticks[0].DeviceLocator)." 'A matched pair runs dual-channel, a measurable uplift in CPU-bound games. Hardware change - your call.' }
     $slow = @($sticks | Where-Object { $_.ConfiguredClockSpeed -and $_.Speed -and $_.ConfiguredClockSpeed -lt ($_.Speed * 0.9) })
-    if ($slow.Count) { Add-Finding 'medium' 'gaming' "RAM configured at $($slow[0].ConfiguredClockSpeed) MT/s, below its reported $($slow[0].Speed) MT/s" 'Memory is running below the speed the module reports.' 'Check BIOS memory settings (EXPO/XMP). This is a firmware setting you change yourself; test stability afterwards.' }
+    if ($slow.Count) { Add-Finding "ram-speed" 'medium' 'gaming' "RAM configured at $($slow[0].ConfiguredClockSpeed) MT/s, below its reported $($slow[0].Speed) MT/s" 'Memory is running below the speed the module reports.' 'Check BIOS memory settings (EXPO/XMP). This is a firmware setting you change yourself; test stability afterwards.' }
     else {
         $s0 = $sticks | Select-Object -First 1
-        if ($s0 -and $s0.SMBIOSMemoryType -eq 34 -and $s0.ConfiguredClockSpeed -le 4800) { Add-Finding 'low' 'gaming' "DDR5 running at $($s0.ConfiguredClockSpeed) MT/s (JEDEC base)" "Part number: $("$($s0.PartNumber)".Trim())." 'If the kit is sold as faster (e.g. DDR5-6000), enable EXPO/XMP in BIOS yourself and test stability.' }
-        if ($s0 -and $s0.SMBIOSMemoryType -eq 26 -and $s0.ConfiguredClockSpeed -le 2666) { Add-Finding 'low' 'gaming' "DDR4 running at $($s0.ConfiguredClockSpeed) MT/s" "Part number: $("$($s0.PartNumber)".Trim())." 'If the kit is rated faster (e.g. 3200/3600), enable XMP/DOCP in BIOS yourself.' }
+        if ($s0 -and $s0.SMBIOSMemoryType -eq 34 -and $s0.ConfiguredClockSpeed -le 4800) { Add-Finding "ddr5" 'low' 'gaming' "DDR5 running at $($s0.ConfiguredClockSpeed) MT/s (JEDEC base)" "Part number: $("$($s0.PartNumber)".Trim())." 'If the kit is sold as faster (e.g. DDR5-6000), enable EXPO/XMP in BIOS yourself and test stability.' }
+        if ($s0 -and $s0.SMBIOSMemoryType -eq 26 -and $s0.ConfiguredClockSpeed -le 2666) { Add-Finding "ddr4" 'low' 'gaming' "DDR4 running at $($s0.ConfiguredClockSpeed) MT/s" "Part number: $("$($s0.PartNumber)".Trim())." 'If the kit is rated faster (e.g. 3200/3600), enable XMP/DOCP in BIOS yourself.' }
     }
 
     # software detection
@@ -460,9 +489,9 @@ Invoke-Section 'gaming' {
     $out.dualCcdX3D = ($cpuName -match '\b(7900X3D|7950X3D|9900X3D|9950X3D)\b')
     $out.software.virtualDisplayDriver = [bool](@($vcs | Where-Object { $_.Name -match 'Virtual Display|IddSample|Mtt|Parsec|SudoMaker|Sunshine' }).Count)
     if ($out.dualCcdX3D) {
-        if ($out.gameMode -eq 'Off') { Add-Finding 'high' 'gaming' 'Game Mode is off on a dual-CCD Ryzen X3D CPU' 'AMD 3D V-Cache Performance Optimizer relies on Game Mode + Game Bar to park the non-V-Cache CCD during games.' 'Turn Game Mode on: Settings > Gaming > Game Mode.' }
-        if (-not $out.software.gameBar) { Add-Finding 'high' 'gaming' 'Xbox Game Bar is missing on a dual-CCD Ryzen X3D CPU' 'AMD core parking uses Game Bar to detect games.' 'Reinstall "Xbox Game Bar" from the Microsoft Store.' }
-        if (-not $out.software.amd3dVCacheOptimizer) { Add-Finding 'high' 'gaming' 'AMD 3D V-Cache Performance Optimizer service not found' 'Required for correct core parking on dual-CCD X3D CPUs.' 'Install the latest AMD Chipset Software from amd.com.' }
+        if ($out.gameMode -eq 'Off') { Add-Finding "game-mode" 'high' 'gaming' 'Game Mode is off on a dual-CCD Ryzen X3D CPU' 'AMD 3D V-Cache Performance Optimizer relies on Game Mode + Game Bar to park the non-V-Cache CCD during games.' 'Turn Game Mode on: Settings > Gaming > Game Mode.' }
+        if (-not $out.software.gameBar) { Add-Finding "game-bar" 'high' 'gaming' 'Xbox Game Bar is missing on a dual-CCD Ryzen X3D CPU' 'AMD core parking uses Game Bar to detect games.' 'Reinstall "Xbox Game Bar" from the Microsoft Store.' }
+        if (-not $out.software.amd3dVCacheOptimizer) { Add-Finding "x3d-optimizer" 'high' 'gaming' 'AMD 3D V-Cache Performance Optimizer service not found' 'Required for correct core parking on dual-CCD X3D CPUs.' 'Install the latest AMD Chipset Software from amd.com.' }
     }
     # power plan: AMD and Microsoft ship Balanced as the default for Ryzen desktops (CPPC preferred cores, boost, core parking)
     $stdPlans = @('381b4222-f694-41f0-9685-ff5bb260df2e', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c', 'a1841308-3541-4fab-bc81-f71556f20b4a', 'e9a42b02-d5df-448d-aa00-03f14749eb61')
@@ -470,17 +499,17 @@ Invoke-Section 'gaming' {
     $planSev = if ($out.dualCcdX3D) { 'high' } else { 'low' }
     if ($activeGuid -and $activeGuid -ne '381b4222-f694-41f0-9685-ff5bb260df2e' -and $cpuName -match 'Ryzen' -and -not $audit.system.isLaptop) {
         $custom = if ($stdPlans -notcontains $activeGuid) { ' It is a custom plan imported by a third-party tool.' } else { '' }
-        Add-Finding $planSev 'gaming' "Active power plan is '$($out.powerPlan.activeName)', not Balanced" "AMD recommends the Windows Balanced plan for Ryzen desktops; High/Ultimate plans mostly raise idle power and temperatures with typically little or no FPS gain, and on dual-CCD X3D CPUs they stop core parking from working.$custom" 'Switch to Balanced (reversible, logged): Invoke-Change.ps1 -Action SetPowerPlan -Name Balanced. Benchmark before/after if you want proof.'
+        Add-Finding "power-plan" $planSev 'gaming' "Active power plan is '$($out.powerPlan.activeName)', not Balanced" "AMD recommends the Windows Balanced plan for Ryzen desktops; High/Ultimate plans mostly raise idle power and temperatures with typically little or no FPS gain, and on dual-CCD X3D CPUs they stop core parking from working.$custom" 'Switch to Balanced (reversible, logged): Invoke-Change.ps1 -Action SetPowerPlan -Name Balanced. Benchmark before/after if you want proof.'
     }
     $dupPlans = @($plans | Group-Object { $_.name } | Where-Object Count -gt 1)
-    foreach ($d in $dupPlans) { Add-Finding 'info' 'gaming' "Duplicate power plan '$($d.Name)' ($($d.Count) copies)" 'Usually left behind by tweak tools run more than once.' 'Harmless. Remove spare copies in Control Panel > Power Options only if you want a tidy list.' }
+    foreach ($d in $dupPlans) { Add-Finding "duplicate-plan:$($d.Name)" 'info' 'gaming' "Duplicate power plan '$($d.Name)' ($($d.Count) copies)" 'Usually left behind by tweak tools run more than once.' 'Harmless. Remove spare copies in Control Panel > Power Options only if you want a tidy list.' }
     # monitor wired to the iGPU while a discrete GPU exists
     $dgpu = @($vcs | Where-Object { $_.Name -match 'RX \d|Radeon RX|GeForce|RTX|GTX|Arc A|Arc B' })
     $igpuActive = @($vcs | Where-Object { $_.Name -match '^AMD Radeon\(TM\) Graphics$|Intel\(R\) (UHD|Iris|HD) Graphics|Radeon\(TM\) \d+M' -and $_.CurrentHorizontalResolution })
-    if ($dgpu.Count -and $igpuActive.Count) { Add-Finding 'low' 'gaming' 'A display is connected to the motherboard (integrated GPU)' "$($igpuActive[0].Name) is driving $($igpuActive[0].CurrentHorizontalResolution)x$($igpuActive[0].CurrentVerticalResolution) @ $($igpuActive[0].CurrentRefreshRate) Hz." 'Fine for a secondary screen. Make sure the gaming monitor is plugged into the graphics card, and games render on the discrete GPU (Settings > System > Display > Graphics).' }
-    if ($out.gameCapture.backgroundRecording) { Add-Finding 'low' 'gaming' 'Background recording ("Record what happened") is on' 'Continuously encodes gameplay in the background.' 'Turn off in Settings > Gaming > Captures if you do not use it (you may already use Adrenalin/OBS for clips).' }
-    if ($out.gameMode -eq 'Off' -and -not $out.software.amd3dVCacheOptimizer) { Add-Finding 'low' 'gaming' 'Game Mode is off' 'Microsoft default is on.' 'Settings > Gaming > Game Mode.' }
-    if ($out.vbs -and $out.vbs.memoryIntegrityRunning) { Add-Finding 'info' 'security' 'Memory Integrity (HVCI) is on' 'Security feature with a small gaming cost on some systems.' 'Reported for context only. This skill will not disable Windows security features.' }
+    if ($dgpu.Count -and $igpuActive.Count) { Add-Finding "igpu" 'low' 'gaming' 'A display is connected to the motherboard (integrated GPU)' "$($igpuActive[0].Name) is driving $($igpuActive[0].CurrentHorizontalResolution)x$($igpuActive[0].CurrentVerticalResolution) @ $($igpuActive[0].CurrentRefreshRate) Hz." 'Fine for a secondary screen. Make sure the gaming monitor is plugged into the graphics card, and games render on the discrete GPU (Settings > System > Display > Graphics).' }
+    if ($out.gameCapture.backgroundRecording) { Add-Finding "recording" 'low' 'gaming' 'Background recording ("Record what happened") is on' 'Continuously encodes gameplay in the background.' 'Turn off in Settings > Gaming > Captures if you do not use it (you may already use Adrenalin/OBS for clips).' }
+    if ($out.gameMode -eq 'Off' -and -not $out.software.amd3dVCacheOptimizer) { Add-Finding "game-mode" 'low' 'gaming' 'Game Mode is off' 'Microsoft default is on.' 'Settings > Gaming > Game Mode.' }
+    if ($out.vbs -and $out.vbs.memoryIntegrityRunning) { Add-Finding "hvci" 'info' 'security' 'Memory Integrity (HVCI) is on' 'Security feature with a small gaming cost on some systems.' 'Reported for context only. This skill will not disable Windows security features.' }
 
     # game libraries
     $libs = New-Object System.Collections.Generic.List[object]
@@ -509,7 +538,7 @@ Invoke-Section 'gaming' {
         $dl = $l.path.Substring(0, 2).ToUpper()
         $l.drive = $dl
         if ($vols.ContainsKey($dl)) { $l.mediaType = $vols[$dl].mediaType; $l.freePct = $vols[$dl].freePct }
-        if ($l.mediaType -eq 'HDD') { Add-Finding 'low' 'gaming' "$($l.platform) library on a hard drive ($($l.path))" 'Modern games stream assets constantly; HDDs cause long loads and stutter.' 'Move frequently played games to an SSD using the launcher''s own Move feature.' }
+        if ($l.mediaType -eq 'HDD') { Add-Finding "library:$($l.path)" 'low' 'gaming' "$($l.platform) library on a hard drive ($($l.path))" 'Modern games stream assets constantly; HDDs cause long loads and stutter.' 'Move frequently played games to an SSD using the launcher''s own Move feature.' }
     }
     $out.gameLibraries = $libs.ToArray()
 
@@ -517,32 +546,32 @@ Invoke-Section 'gaming' {
     try {
         $out.network = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object Status -eq 'Up' | ForEach-Object { [ordered]@{ name = $_.Name; description = $_.InterfaceDescription; linkSpeed = $_.LinkSpeed; media = "$($_.PhysicalMediaType)" } })
         $wired = @($out.network | Where-Object { $_.media -match '802\.3' })
-        foreach ($w in $wired) { if ($w.linkSpeed -match '^100 Mbps') { Add-Finding 'medium' 'network' "Ethernet '$($w.name)' linked at 100 Mbps" 'Usually a damaged cable, a Cat5 cable or a bad port.' 'Try another cable/port; expect 1 Gbps or more.' } }
-        if (-not $wired.Count -and ($out.software.sunshine -or $out.software.apollo -or $out.software.moonlight)) { Add-Finding 'low' 'network' 'Game streaming over Wi-Fi only' 'Moonlight/Sunshine/Apollo detected with no wired connection.' 'Wired Ethernet on the host gives the biggest streaming quality/latency improvement.' }
-    } catch { $out.network = @() }
+        foreach ($w in $wired) { if ($w.linkSpeed -match '^100 Mbps') { Add-Finding "link:$($w.name)" 'medium' 'network' "Ethernet '$($w.name)' linked at 100 Mbps" 'Usually a damaged cable, a Cat5 cable or a bad port.' 'Try another cable/port; expect 1 Gbps or more.' } }
+        if (-not $wired.Count -and ($out.software.sunshine -or $out.software.apollo -or $out.software.moonlight)) { Add-Finding "wireless" 'low' 'network' 'Game streaming over Wi-Fi only' 'Moonlight/Sunshine/Apollo detected with no wired connection.' 'Wired Ethernet on the host gives the biggest streaming quality/latency improvement.' }
+    } catch { $audit.incomplete += 'gaming'; $out.network = @() }
     $out
 }
 
 # ============================================================ drivers & updates
 Invoke-Section 'drivers' {
     $out = [ordered]@{}
-    $problem = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.ConfigManagerErrorCode -and $_.ConfigManagerErrorCode -ne 0 })
+    $problem = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.ConfigManagerErrorCode -and $_.ConfigManagerErrorCode -ne 0 })
     $out.problemDevices = @($problem | ForEach-Object { [ordered]@{ name = $_.Name; errorCode = $_.ConfigManagerErrorCode; deviceId = $_.PNPDeviceID } })
-    foreach ($p in $problem) { if ($p.ConfigManagerErrorCode -ne 22) { Add-Finding 'medium' 'drivers' "Device problem: $($p.Name)" "Device Manager error code $($p.ConfigManagerErrorCode)." 'Check Device Manager; install the driver from the device/motherboard vendor or Windows Update.' } }
+    foreach ($p in $problem) { if ($p.ConfigManagerErrorCode -ne 22) { Add-Finding "device:$($p.PNPDeviceID)" 'medium' 'drivers' "Device problem: $($p.Name)" "Device Manager error code $($p.ConfigManagerErrorCode)." 'Check Device Manager; install the driver from the device/motherboard vendor or Windows Update.' } }
     $out.gpuDrivers = @(Get-CimInstance Win32_VideoController | ForEach-Object { [ordered]@{ name = $_.Name; version = $_.DriverVersion; date = if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') } else { $null } } })
     foreach ($g in Get-CimInstance Win32_VideoController) {
-        if ($g.DriverDate -and ((Get-Date) - $g.DriverDate).TotalDays -gt 180 -and $g.Name -notmatch 'Basic|Virtual|Parsec|Idd|Mtt') { Add-Finding 'low' 'drivers' "$($g.Name) driver is $([math]::Round(((Get-Date)-$g.DriverDate).TotalDays)) days old" "Version $($g.DriverVersion)." 'Update through the vendor app (AMD Software: Adrenalin Edition > Check for updates). Avoid third-party driver updaters.' }
+        if ($g.DriverDate -and ((Get-Date) - $g.DriverDate).TotalDays -gt 180 -and $g.Name -notmatch 'Basic|Virtual|Parsec|Idd|Mtt') { Add-Finding "gpu:$($g.DeviceID)" 'low' 'drivers' "$($g.Name) driver is $([math]::Round(((Get-Date)-$g.DriverDate).TotalDays)) days old" "Version $($g.DriverVersion)." 'Update through the vendor app (AMD Software: Adrenalin Edition > Check for updates). Avoid third-party driver updaters.' }
     }
     $adrenalin = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '^AMD Software' } | Select-Object -First 1
     $out.amdSoftware = if ($adrenalin) { [ordered]@{ name = $adrenalin.DisplayName; version = $adrenalin.DisplayVersion } } else { $null }
     try {
         $disp = (pnputil /enum-drivers /class Display 2>$null | Out-String)
         $out.displayDriverPackages = ([regex]::Matches($disp, 'Published Name:\s+(oem\d+\.inf)')).Count
-        if ($out.displayDriverPackages -gt 3) { Add-Finding 'info' 'drivers' "$($out.displayDriverPackages) display driver packages in the driver store" 'Old GPU driver packages accumulate after updates.' 'Optional manual review only (pnputil). The skill does not remove driver packages automatically.' }
+        if ($out.displayDriverPackages -gt 3) { Add-Finding "drivers" 'info' 'drivers' "$($out.displayDriverPackages) display driver packages in the driver store" 'Old GPU driver packages accumulate after updates.' 'Optional manual review only (pnputil). The skill does not remove driver packages automatically.' }
     } catch { }
-    $hf = @(Get-CimInstance Win32_QuickFixEngineering -ErrorAction SilentlyContinue | Where-Object InstalledOn | Sort-Object InstalledOn -Descending)
+    $hf = @(Get-CimInstance Win32_QuickFixEngineering -ErrorAction Stop | Where-Object InstalledOn | Sort-Object InstalledOn -Descending)
     $out.lastUpdateInstalled = if ($hf.Count) { $hf[0].InstalledOn.ToString('yyyy-MM-dd') } else { $null }
-    if ($hf.Count -and ((Get-Date) - $hf[0].InstalledOn).TotalDays -gt 45) { Add-Finding 'medium' 'updates' "No Windows update installed for $([math]::Round(((Get-Date)-$hf[0].InstalledOn).TotalDays)) days" "Last: $($out.lastUpdateInstalled) ($($hf[0].HotFixID))." 'Settings > Windows Update > Check for updates.' }
+    if ($hf.Count -and ((Get-Date) - $hf[0].InstalledOn).TotalDays -gt 45) { Add-Finding "last-update" 'medium' 'updates' "No Windows update installed for $([math]::Round(((Get-Date)-$hf[0].InstalledOn).TotalDays)) days" "Last: $($out.lastUpdateInstalled) ($($hf[0].HotFixID))." 'Settings > Windows Update > Check for updates.' }
     if ($IncludeWinget -or $Mode -eq 'Deep') {
         $wg = Get-Command winget -ErrorAction SilentlyContinue
         if ($wg) {
@@ -561,9 +590,9 @@ Invoke-Section 'health' {
     if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pending += 'Windows Update' }
     if (Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'PendingFileRenameOperations') { $pending += 'Pending file renames' }
     $out.pendingReboot = $pending
-    if ($pending.Count) { Add-Finding 'low' 'health' 'A restart is pending' ($pending -join ', ') 'Restart before doing maintenance or benchmarking.' }
+    if ($pending.Count) { Add-Finding "restart" 'low' 'health' 'A restart is pending' ($pending -join ', ') 'Restart before doing maintenance or benchmarking.' }
     $up = $audit.system.uptimeDays
-    if ($up -gt 14) { Add-Finding 'low' 'health' "Up for $up days without a restart" 'Long uptimes accumulate leaks and delay updates.' 'Restart regularly (shut down with Fast Startup does not reset the kernel).' }
+    if ($up -gt 14) { Add-Finding "uptime" 'low' 'health' "Up for $up days without a restart" 'Long uptimes accumulate leaks and delay updates.' 'Restart regularly (shut down with Fast Startup does not reset the kernel).' }
 
     $unexpected = Get-EventCount @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $since }
     $bugchecks  = Get-EventCount @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001; StartTime = $since }
@@ -580,6 +609,7 @@ Invoke-Section 'health' {
     $out.diskEvents = $disk.Count
     $crashGroups = @($appCrash | ForEach-Object { if ($_.Properties.Count) { $_.Properties[0].Value } } | Group-Object | Sort-Object Count -Descending | Select-Object -First 10 | ForEach-Object { [ordered]@{ app = $_.Name; count = $_.Count } })
     $out.appCrashes = $crashGroups
+    $out.appCrashCount = $appCrash.Count
     $out.appHangs = $appHang.Count
     $topErrors = Get-EventCount @{ LogName = 'System'; Level = @(1, 2); StartTime = $since } 2000
     $out.topSystemErrors = @($topErrors | Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Object -First 10 | ForEach-Object { [ordered]@{ source = $_.Name; count = $_.Count; lastMessage = (($_.Group[0].Message -split "`n")[0]) } })
@@ -588,12 +618,12 @@ Invoke-Section 'health' {
         $out.minidumps = @($md | Select-Object -First 10 | ForEach-Object { [ordered]@{ file = $_.Name; time = $_.LastWriteTime.ToString('o') } })
     } catch { $out.minidumps = 'needs admin to list' }
 
-    if ($bugchecks.Count) { Add-Finding 'high' 'health' "$($bugchecks.Count) blue screen(s) in 14 days" (($out.bugChecks | Select-Object -First 2 | ForEach-Object { $_.message }) -join ' | ') 'Keep minidumps; investigate driver/memory/overclock stability before any cleanup of dump files.' }
-    if ($unexpected.Count) { Add-Finding 'medium' 'health' "$($unexpected.Count) unexpected shutdown(s) in 14 days" 'Kernel-Power 41: the PC lost power or hard-reset.' 'Check PSU, overclocks/undervolts (PBO, Curve Optimizer, EXPO) and temperatures.' }
-    if ($whea.Count) { Add-Finding 'high' 'health' "$($whea.Count) WHEA hardware error event(s) in 14 days" 'CPU/memory/PCIe errors are commonly caused by unstable overclocks (PBO/Curve Optimizer/EXPO) or failing hardware.' 'Return CPU/memory settings to stock to test, update BIOS, and re-check.' }
-    if ($tdr.Count) { Add-Finding 'medium' 'health' "$($tdr.Count) GPU driver timeout(s) (TDR) in 14 days" 'Display driver stopped responding and recovered.' 'Clean-update the GPU driver via Adrenalin (Factory Reset option), check GPU overclock/undervolt and power cables.' }
-    if ($disk.Count -gt 5) { Add-Finding 'medium' 'health' "$($disk.Count) disk/file-system warnings in 14 days" 'From disk, Ntfs, stornvme or storahci.' 'Check SMART health; back up data.' }
-    foreach ($c in $crashGroups | Where-Object { $_.count -ge 3 }) { Add-Finding 'low' 'health' "$($c.app) crashed $($c.count) times in 14 days" 'Application Error 1000.' 'Verify game files in the launcher; update or reinstall the app.' }
+    if ($bugchecks.Count) { Add-Finding "bsod" 'high' 'health' "$($bugchecks.Count) blue screen(s) in 14 days" (($out.bugChecks | Select-Object -First 2 | ForEach-Object { $_.message }) -join ' | ') 'Keep minidumps; investigate driver/memory/overclock stability before any cleanup of dump files.' }
+    if ($unexpected.Count) { Add-Finding "shutdown" 'medium' 'health' "$($unexpected.Count) unexpected shutdown(s) in 14 days" 'Kernel-Power 41: the PC lost power or hard-reset.' 'Check PSU, overclocks/undervolts (PBO, Curve Optimizer, EXPO) and temperatures.' }
+    if ($whea.Count) { Add-Finding "whea" 'high' 'health' "$($whea.Count) WHEA hardware error event(s) in 14 days" 'CPU/memory/PCIe errors are commonly caused by unstable overclocks (PBO/Curve Optimizer/EXPO) or failing hardware.' 'Return CPU/memory settings to stock to test, update BIOS, and re-check.' }
+    if ($tdr.Count) { Add-Finding "tdr" 'medium' 'health' "$($tdr.Count) GPU driver timeout(s) (TDR) in 14 days" 'Display driver stopped responding and recovered.' 'Clean-update the GPU driver via Adrenalin (Factory Reset option), check GPU overclock/undervolt and power cables.' }
+    if ($disk.Count -gt 5) { Add-Finding "disk-events" 'medium' 'health' "$($disk.Count) disk/file-system warnings in 14 days" 'From disk, Ntfs, stornvme or storahci.' 'Check SMART health; back up data.' }
+    foreach ($c in $crashGroups | Where-Object { $_.count -ge 3 }) { Add-Finding "crash:$($c.app)" 'low' 'health' "$($c.app) crashed $($c.count) times in 14 days" 'Application Error 1000.' 'Verify game files in the launcher; update or reinstall the app.' }
     $out
 }
 
@@ -603,17 +633,19 @@ Invoke-Section 'security' {
     try {
         $mp = Get-MpComputerStatus -ErrorAction Stop
         $out.defender = [ordered]@{ antivirusEnabled = $mp.AntivirusEnabled; realTimeProtection = $mp.RealTimeProtectionEnabled; tamperProtection = $mp.IsTamperProtected; signatureAgeDays = $mp.AntivirusSignatureAge; quickScanAgeDays = $mp.QuickScanAge }
-        if (-not $mp.RealTimeProtectionEnabled) { Add-Finding 'high' 'security' 'Defender real-time protection is off' 'Unless another antivirus is active, the PC is unprotected.' 'Turn it back on in Windows Security > Virus & threat protection.' }
-        if ($mp.AntivirusSignatureAge -gt 7) { Add-Finding 'medium' 'security' "Defender signatures are $($mp.AntivirusSignatureAge) days old" '' 'Windows Security > Virus & threat protection > Protection updates.' }
-    } catch { $out.defender = 'unavailable' }
+        if (-not $mp.RealTimeProtectionEnabled) { Add-Finding "defender" 'high' 'security' 'Defender real-time protection is off' 'Unless another antivirus is active, the PC is unprotected.' 'Turn it back on in Windows Security > Virus & threat protection.' }
+        if ($mp.AntivirusSignatureAge -gt 7) { Add-Finding "definitions" 'medium' 'security' "Defender signatures are $($mp.AntivirusSignatureAge) days old" '' 'Windows Security > Virus & threat protection > Protection updates.' }
+    } catch { $audit.incomplete += 'security'; $out.defender = 'unavailable' }
     try { $out.antivirusProducts = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop | ForEach-Object { $_.displayName }) } catch { }
     try { $out.firewall = @(Get-NetFirewallProfile -ErrorAction Stop | ForEach-Object { [ordered]@{ profile = $_.Name; enabled = [bool]$_.Enabled } })
-          foreach ($f in $out.firewall) { if (-not $f.enabled) { Add-Finding 'high' 'security' "Firewall $($f.profile) profile is off" '' 'Turn it back on in Windows Security > Firewall & network protection.' } } } catch { }
-    $out.uacEnabled = ((Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA') -ne 0)
-    if (-not $out.uacEnabled) { Add-Finding 'high' 'security' 'User Account Control is disabled' '' 'Re-enable UAC.' }
+          foreach ($f in $out.firewall) { if (-not $f.enabled) { Add-Finding "firewall:$($f.profile)" 'high' 'security' "Firewall $($f.profile) profile is off" '' 'Turn it back on in Windows Security > Firewall & network protection.' } } } catch { $audit.incomplete += 'security' }
+    $lua = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA'
+    $out.uacEnabled = if ($null -eq $lua) { $audit.incomplete += 'security'; 'unknown' } else { $lua -ne 0 }
+    if (-not $out.uacEnabled) { Add-Finding "uac" 'high' 'security' 'User Account Control is disabled' '' 'Re-enable UAC.' }
     $sb = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' 'UEFISecureBootEnabled'
     $out.secureBoot = if ($null -eq $sb) { 'unknown/legacy BIOS' } elseif ($sb -eq 1) { 'On' } else { 'Off' }
-    if ($sb -eq 0) { Add-Finding 'medium' 'security' 'Secure Boot is off' 'Several anti-cheat systems (e.g. Vanguard, Javelin/EA, FACEIT for some titles) require it, and it protects boot integrity.' 'Enable in BIOS (requires UEFI/GPT boot).' }
+    if ($null -eq $sb) { $audit.incomplete += 'security' }
+    if ($sb -eq 0) { Add-Finding "secure-boot" 'medium' 'security' 'Secure Boot is off' 'Several anti-cheat systems (e.g. Vanguard, Javelin/EA, FACEIT for some titles) require it, and it protects boot integrity.' 'Enable in BIOS (requires UEFI/GPT boot).' }
     $sac = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' 'VerifiedAndReputablePolicyState'
     $out.smartAppControl = switch ($sac) { 0 { 'Off' } 1 { 'On' } 2 { 'Evaluation' } default { 'unknown' } }
     try { $tpm = Get-CimInstance -Namespace root/cimv2/security/microsofttpm -ClassName Win32_Tpm -ErrorAction Stop; $out.tpm = [ordered]@{ present = $true; enabled = $tpm.IsEnabled_InitialValue; version = $tpm.SpecVersion } } catch { $out.tpm = 'needs admin' }
@@ -640,12 +672,15 @@ Invoke-Section 'dev' {
     }
     $out.virtualDisks = $vhdx
     $big = @($vhdx | Where-Object { $_.sizeBytes -gt 20GB })
-    foreach ($v in $big) { Add-Finding 'info' 'dev' "Large WSL/Docker virtual disk: $(Format-WMBytes $v.sizeBytes)" $v.path 'VHDX files do not shrink automatically. Prune inside the distro/Docker first, then compact (Docker Desktop: Troubleshoot > Clean/Purge data, or wsl --manage <distro> --set-sparse true). Manual step - review before doing it.' }
+    foreach ($v in $big) {
+        $advice = if ($v.path -match '\\Docker\\') { 'Review docker system df. Only prune a specific unused cache after approval. Resetting Docker can destroy local data.' } else { 'Check disk usage inside the WSL distribution. Back up important files before manual maintenance.' }
+        Add-Finding "vhd:$($v.path)" 'info' 'dev' "Large virtual disk ($(Format-WMBytes $v.sizeBytes))" $v.path $advice
+    }
 
     $defaults = @('Documents\Claude Code', 'source', 'Projects', 'repos', 'dev', 'code', 'Documents\GitHub') | ForEach-Object { Join-Path $env:USERPROFILE $_ }
     $roots = @(@($defaults) + @($DevRoots) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
     $out.devRoots = $roots
-    if ($Mode -eq 'Deep' -or $DevRoots.Count) {
+    if ($Mode -eq 'Deep' -or $Profile -eq 'Developer' -or $DevRoots.Count) {
         $nm = New-Object System.Collections.Generic.List[object]
         foreach ($r in $roots) {
             foreach ($d in [WinMaint.Fs]::FindDirs($r, 'node_modules', 5, 30)) {
@@ -655,7 +690,7 @@ Invoke-Section 'dev' {
         }
         $out.nodeModules = @($nm | Sort-Object { $_.sizeBytes } -Descending | Select-Object -First 25)
         $out.nodeModulesTotalBytes = [int64](($nm | Measure-Object -Property sizeBytes -Sum).Sum)
-        if ($out.nodeModulesTotalBytes -gt 5GB) { Add-Finding 'info' 'dev' "$(Format-WMBytes $out.nodeModulesTotalBytes) in node_modules folders across your projects" "$($nm.Count) folders found." 'Review-only: delete node_modules yourself in projects you are not actively working on (npm/pnpm install restores them).' }
+        if ($out.nodeModulesTotalBytes -gt 5GB) { Add-Finding "dependencies" 'info' 'dev' "$(Format-WMBytes $out.nodeModulesTotalBytes) in node_modules folders across your projects" "$($nm.Count) folders found." 'Review-only: delete node_modules yourself in projects you are not actively working on (npm/pnpm install restores them).' }
     }
     $out
 }
@@ -666,36 +701,91 @@ Invoke-Section 'deep' {
     if ($isAdmin) {
         try {
             $a = (DISM.exe /Online /Cleanup-Image /AnalyzeComponentStore /English 2>&1 | Out-String)
+            if ($LASTEXITCODE) { throw 'DISM analysis failed' }
             $out.componentStore = [ordered]@{
                 actualSize = ([regex]::Match($a, 'Actual Size of Component Store\s*:\s*(.+)')).Groups[1].Value.Trim()
                 reclaimablePackages = ([regex]::Match($a, 'Number of Reclaimable Packages\s*:\s*(\d+)')).Groups[1].Value
                 cleanupRecommended = ([regex]::Match($a, 'Component Store Cleanup Recommended\s*:\s*(\w+)')).Groups[1].Value
             }
-            if ($out.componentStore.cleanupRecommended -eq 'Yes') { Add-Finding 'low' 'cleanup' 'Windows component store cleanup recommended' "$($out.componentStore.reclaimablePackages) reclaimable packages." 'Approve the component-store target in Clean mode (no /ResetBase).' }
-        } catch { $out.componentStore = "failed: $($_.Exception.Message)" }
+            if ($out.componentStore.cleanupRecommended -eq 'Yes') { Add-Finding "component-store" 'low' 'cleanup' 'Windows component store cleanup recommended' "$($out.componentStore.reclaimablePackages) reclaimable packages." 'Approve the component-store target in Clean mode (no /ResetBase).' }
+        } catch { $audit.incomplete += 'deep'; $out.componentStore = "failed: $($_.Exception.Message)" }
         try {
             $h = (DISM.exe /Online /Cleanup-Image /CheckHealth /English 2>&1 | Out-String)
+            if ($LASTEXITCODE) { throw 'DISM health check failed' }
             $out.imageHealth = if ($h -match 'No component store corruption detected') { 'Healthy' } elseif ($h -match 'repairable') { 'Repairable corruption' } else { 'See DISM output' }
-            if ($out.imageHealth -ne 'Healthy') { Add-Finding 'medium' 'health' "Windows image health: $($out.imageHealth)" 'DISM /CheckHealth.' 'Run DISM /Online /Cleanup-Image /RestoreHealth then sfc /scannow (admin, with approval).' }
-        } catch { }
+            if ($out.imageHealth -ne 'Healthy') { Add-Finding "image-health" 'medium' 'health' "Windows image health: $($out.imageHealth)" 'DISM /CheckHealth.' 'Run DISM /Online /Cleanup-Image /RestoreHealth then sfc /scannow (admin, with approval).' }
+        } catch { $audit.incomplete += 'deep' }
         try { $out.shadowStorage = (vssadmin list shadowstorage 2>&1 | Out-String).Trim() } catch { }
     } else {
-        $out.note = 'Run elevated for component store analysis, image health check and restore-point storage.'
+        $audit.incomplete += 'deep'; $out.note = 'Run elevated for component store analysis, image health check and restore-point storage.'
     }
     $out
 }
 
+Invoke-Section 'streaming' {
+    if (!$audit.gaming) { throw 'Gaming checks are unavailable' }
+    $stream = Get-WMStreaming $audit.gaming
+    if (!$stream.hostRunning -and ($Profile -eq 'Streaming' -or $Mode -eq 'Streaming')) {
+        Add-Finding 'host-idle' 'medium' 'streaming' 'No running Sunshine or Apollo host detected' 'Moonlight clients do not need a local host.' 'If this PC hosts your stream, check that the host is running before connecting.'
+    }
+    if (!$stream.links.Count) { $audit.incomplete += 'streaming' }
+    $stream
+}
+
+Invoke-Section 'laptop' {
+    $packs = @(Get-CimInstance Win32_Battery)
+    $summary = @($packs | ForEach-Object { "Charge $($_.EstimatedChargeRemaining)% | Battery status code $($_.BatteryStatus)" })
+    if (!$packs.Count) { $summary = @('No battery reported') }
+    foreach ($pack in $packs) {
+        if ($pack.EstimatedChargeRemaining -lt 20 -and $pack.BatteryStatus -eq 1) {
+            Add-Finding 'battery-low' 'medium' 'laptop' 'Battery below 20% while discharging' 'Running on battery.' 'Connect mains power before lengthy maintenance.'
+        }
+    }
+    [ordered]@{ summary=$summary }
+}
+
+Invoke-Section 'explorer' {
+    $roots = $ExploreRoots
+    if (!$roots.Count) { $roots = @('Downloads','Desktop','Videos','Documents' | ForEach-Object { Join-Path $env:USERPROFILE $_ }) }
+    $scan = Get-WMExplorer $roots
+    $scan.leftovers = @()
+    foreach ($entry in Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue) {
+        $location = "$($entry.InstallLocation)".Trim('"')
+        if (!$entry.DisplayName -or $location -notmatch '^[A-Za-z]:\\.' -or $location -match '%') { continue }
+        try { $parent = [IO.Path]::GetDirectoryName($location.TrimEnd('\')) } catch { continue }
+        if ([WinMaint.Fs]::SafePath($parent) -and !(Test-Path -LiteralPath $location -ErrorAction SilentlyContinue)) {
+            $scan.leftovers += "$($entry.DisplayName) | Missing installation folder $location (verify in Installed apps)"
+        }
+    }
+    $scan
+}
+
+if ($Mode -in 'Ready','Streaming' -or ($Profile -in 'Gaming','Streaming' -and $audit.performance)) {
+    $audit.readiness = @(Get-WMReadiness $audit)
+}
+
 # ============================================================ output
 $audit.findings = @($findings | Sort-Object @{ Expression = { @{ high = 0; medium = 1; low = 2; info = 3 }[$_.severity] } }, area)
+$audit.incomplete = @($audit.incomplete | Select-Object -Unique)
 $audit.finishedAt = (Get-Date).ToString('o')
 $audit.durationSeconds = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
 $audit.driveFree = Get-WMDriveFree
 
 $dataDir = Initialize-WMDataDir
 $stamp = Get-WMTimestamp
+$reports = Join-Path $dataDir 'reports'
+if ($Privacy) {
+    $sharePath = Join-Path $reports "share-$stamp.html"
+    New-WMDashboard $audit @() -Privacy | Set-Content -LiteralPath $sharePath -Encoding UTF8 -ErrorAction Stop
+    Write-Output "SHARE_HTML: $sharePath"
+    return
+}
+$history = @(Get-WMHistory $audit $reports)
 $base = "audit-$stamp-$($Mode.ToLower())$(if ($Label) { '-' + ($Label -replace '[^\w-]', '') })"
 $jsonPath = Join-Path $dataDir "reports\$base.json"
 $mdPath = Join-Path $dataDir "reports\$base.md"
+$htmlPath = Join-Path $reports "$base.html"
+New-WMDashboard $audit $history | Set-Content -LiteralPath $htmlPath -Encoding UTF8 -ErrorAction Stop
 $audit | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
 
 # ---------- markdown
@@ -721,7 +811,7 @@ if (@($audit.findings).Count) {
     L '| Severity | Area | Finding | Detail | Recommendation |'
     L '|---|---|---|---|---|'
     foreach ($f in $audit.findings) { L "| $($f.severity) | $($f.area) | $(Esc $f.title) | $(Esc $f.detail) | $(Esc $f.recommendation) |" }
-} else { L 'No issues found in the selected sections.' }
+} else { L 'No issues found in completed checks.' }
 L ''
 if ($audit.storage) {
     L '## Storage'
@@ -742,10 +832,12 @@ if ($audit.cleanup) {
     L ''
     L '| Id | Target | Tier | Scope | Total | Est. recoverable | Notes |'
     L '|---|---|---|---|---|---|---|'
-    foreach ($t in $c.targets | Where-Object { $_.totalBytes -gt 0 -or $_.measurementIncomplete } | Sort-Object { $_.tier }, { - $_.estimatedRecoverableBytes }) {
+    foreach ($t in $c.targets | Where-Object { $_.totalBytes -gt 0 -or $_.measurementIncomplete -or $_.blocked } | Sort-Object { $_.tier }, { - $_.estimatedRecoverableBytes }) {
         $notes = @()
+        if ($t.blocked) { $notes += $t.blocked }
+        if ($t.recoveryUnknown) { $notes += 'recovery unknown, excluded from total' }
         if ($t.blockingProcesses.Count) { $notes += "close: $($t.blockingProcesses -join ', ')" }
-        if ($t.measurementIncomplete) { $notes += 'measurement incomplete (needs admin)' }
+        if ($t.measurementIncomplete) { $notes += 'measurement incomplete (access, time limit or redirected path)' }
         if ($t.method -eq 'tool-command' -and -not $t.toolAvailable) { $notes += 'tool not on PATH' }
         if ($t.method -eq 'report-only') { $notes += 'report only' }
         L "| $($t.id) | $(Esc $t.label) | $($t.tier) | $($t.scope) | $(Format-WMBytes $t.totalBytes) | $(Format-WMBytes $t.estimatedRecoverableBytes) | $(Esc ($notes -join '; ')) |"
@@ -814,7 +906,7 @@ if ($audit.drivers) {
     if ($d.wingetUpgrades) { L ''; L '```'; foreach ($w in $d.wingetUpgrades) { L $w }; L '```' }
     L ''
 }
-if ($audit.health) {
+if ($audit.health -and 'health' -notin $audit.incomplete) {
     $h = $audit.health
     L '## Health (last 14 days)'
     L "- Blue screens: $($h.bugChecks.Count); unexpected shutdowns: $($h.unexpectedShutdowns); WHEA: $($h.wheaEvents); GPU timeouts: $($h.gpuDriverTimeouts); disk warnings: $($h.diskEvents); app hangs: $($h.appHangs)"
@@ -845,10 +937,28 @@ if ($audit.deep) {
     if ($audit.deep.note) { L "- $($audit.deep.note)" }
     L ''
 }
+L "Profile: $Profile"
+if ($audit.readiness) { L '## Before you play'; foreach ($item in $audit.readiness) { L "- $(Esc $item)" } }
+if ($audit.laptop) { L '## Battery'; foreach ($line in $audit.laptop.summary) { L "- $(Esc $line)" } }
+if ($audit.streaming) {
+    L '## Streaming'
+    foreach ($item in ($audit.streaming.apps + $audit.streaming.links + $audit.streaming.displays)) { L "- $(Esc $item)" }
+    if (!$audit.streaming.displays.Count) { L 'No virtual display detected.' }
+}
+if ($audit.explorer) {
+    L '## Storage explorer (manual review only)'
+    L "Partial scan: $($audit.explorer.partial). Duplicate candidates match by name and size only."
+    foreach ($item in $audit.explorer.largest) { L "- $(Format-WMBytes $item.bytes) | $(Esc $item.path)" }
+    foreach ($item in $audit.explorer.duplicates) { L "- Possible duplicates | $(Esc ($item.paths -join ' / '))" }
+    foreach ($item in $audit.explorer.oldInstallers) { L "- Older installer | $(Esc $item.path)" }
+    foreach ($item in $audit.explorer.leftovers) { L "- $(Esc $item)" }
+}
+if ($audit.incomplete.Count) { L "Incomplete sections: $(($audit.incomplete | Select-Object -Unique) -join ', ')" }
 if ($audit.errors.Count) { L '## Audit errors'; foreach ($e in $audit.errors) { L "- $e" }; L '' }
 L "Snapshot: ``$jsonPath``"
 $md.ToString() | Set-Content -LiteralPath $mdPath -Encoding UTF8
 
 if (-not $Quiet) { Write-Host '' ; Write-Output $md.ToString() }
+Write-Output "AUDIT_HTML: $htmlPath"
 Write-Output "AUDIT_JSON: $jsonPath"
 Write-Output "AUDIT_MD: $mdPath"

@@ -16,8 +16,10 @@ This file explains what they enforce, so you can explain refusals to the user.
 | Tiering | `tier` | Tier 3 needs `-AllowTier3`. Report-only targets cannot be executed. |
 | Protected services, Appx, startup | `protected.json` patterns | Refused with no override. The single exception: a protected *startup entry* can be disabled with `-AllowProtectedStartup` when the user names it, because that is reversible and breaks nothing. |
 | Windows services | `Invoke-Change.ps1` | Windows (`\Windows\`/svchost) services can only be changed if listed in `optionalMicrosoftServices`. Changes are only Automatic → Manual, never Disabled. |
-| Journal | `journal.jsonl` | Every change records its previous state. `Undo-Change.ps1` reverses it. |
+| Journal | `journal.jsonl` | Settings changes record previous state before execution. Failed undo attempts remain open. `Undo-Change.ps1` reverses it. |
 | Backups | `Backup-State.ps1`, `New-RestorePoint.ps1` | Config export before changes. Restore point before system-level changes. |
+
+Personal exclusions in the local protect.json file add to these protections. Diagnostic files are kept when recent crashes are detected or crash history is unavailable. Deleted files cannot be restored through the journal. Store app recovery may require manual reinstallation.
 
 ## Protected data (never deleted or modified)
 

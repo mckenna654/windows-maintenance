@@ -24,11 +24,13 @@ param(
     [int]$MaxSecondsPerPath = 300
 )
 
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'WinMaint.Common.ps1')
 
 $catalog = Get-WMConfig 'clean-targets'
 $isAdmin = Test-WMAdmin
+$null = Get-WMProtection
+$crashStatus = Get-WMCrashStatus
 $byId = @{}; foreach ($t in $catalog.targets) { $byId[$t.id] = $t }
 
 $ids = New-Object System.Collections.Generic.List[string]
@@ -65,6 +67,8 @@ foreach ($id in $ids) {
     $t = $byId[$id]
     if (-not $t) { Add-Result $id 'refused-unknown' 'not in the cleanup catalog; only catalog targets can be cleaned'; continue }
     if ($t.method -eq 'report-only') { Add-Result $id 'manual' "report-only target. $($t.note)"; continue }
+    $block = Get-WMTargetBlock $t $crashStatus
+    if ($block) { Add-Result $id 'refused-protected' $block; continue }
     if ($t.tier -ge 3 -and -not $AllowTier3) { Add-Result $id 'refused-tier3' 'tier-3 target needs -AllowTier3 after an explicit per-item approval'; continue }
     if ($t.scope -eq 'admin' -and -not $isAdmin) { Add-Result $id 'skipped-needs-admin' 'ELEVATION_REQUIRED: re-run this target from an elevated PowerShell'; continue }
     if ($t.requiresClosed) {
@@ -82,7 +86,7 @@ foreach ($id in $ids) {
                 foreach ($root in $roots) {
                     $why = Test-WMCleanRoot $root
                     if ($why) { $refused += $why; continue }
-                    $est += (Measure-WMPath $root $minAge 30).EligibleBytes
+                    $est += (Measure-WMPath $root $minAge 30 $t.excludeNames).EligibleBytes
                     if ($Execute) {
                         $r = Remove-WMContents $root $minAge ([string[]]$t.excludeNames) $MaxSecondsPerPath
                         $freed += $r.DeletedBytes; $locked += $r.SkippedLocked; $errs += $r.Errors
@@ -96,7 +100,7 @@ foreach ($id in $ids) {
                     if ($errs) { $detail += "; $errs error(s)" }
                     if ($trunc) { $detail += '; stopped at time limit (run again to continue)' }
                     if ($refused.Count) { $detail += "; refused: $($refused -join '; ')" }
-                    Add-Result $id 'cleaned' $detail $est $freed @{ roots = $roots; skippedLocked = $locked }
+                    Add-Result $id $(if ($errs -or $trunc -or $refused.Count) { 'partial' } else { 'cleaned' }) $detail $est $freed @{ roots = $roots; skippedLocked = $locked }
                 } else {
                     Add-Result $id 'would-clean' "$($roots.Count) folder(s): $($roots -join '; ')" $est
                 }
@@ -107,7 +111,8 @@ foreach ($id in $ids) {
                 $f = Get-Item -LiteralPath $files[0] -Force
                 $why = Test-WMCleanRoot $f.FullName
                 if ($why) { Add-Result $id 'refused-protected' $why; break }
-                if ($f.LastWriteTime -gt (Get-Date).AddDays(-$minAge)) { Add-Result $id 'skipped-too-new' "newer than $minAge days" $f.Length; break }
+                if ($f.LastWriteTime -gt (Get-Date).AddDays(-$minAge)) { Add-Result $id 'skipped-too-new' "newer than $minAge days"; break }
+                if ($f.PSIsContainer) { throw 'Expected a single file' }
                 if ($Execute) { $len = $f.Length; Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; Add-Result $id 'cleaned' $f.FullName $len $len }
                 else { Add-Result $id 'would-clean' $f.FullName $f.Length }
             }
@@ -117,13 +122,18 @@ foreach ($id in $ids) {
                 $cmdText = "$($t.command.exe) $($t.command.args -join ' ')"
                 if ($t.measurePaths -and @($t.measurePaths).Count -and -not (Resolve-WMPaths ([string[]]$t.measurePaths)).Count) { Add-Result $id 'nothing-to-do' 'cache folder not present'; break }
                 $before = Measure-Spec $t 0
-                if (-not $Execute) { Add-Result $id 'would-clean' "would run: $cmdText" $before; break }
+                $estimate = $before
+                if ($id -in 'npm-cache','pnpm-store','uv-cache','docker-build-cache') {
+                    $estimate = 0
+                    $cmdText += " (recovery unknown, measured cache $(Format-WMBytes $before))"
+                }
+                if (-not $Execute) { Add-Result $id 'would-clean' "would run: $cmdText" $estimate; break }
                 $cargs = [string[]]$t.command.args
                 $output = & $exe.Source @cargs 2>&1 | Out-String
                 $code = $LASTEXITCODE
                 $after = Measure-Spec $t 0
                 $status = if ($code -eq 0) { 'cleaned' } elseif ($after -lt $before) { 'partial' } else { 'error' }
-                Add-Result $id $status "ran: $cmdText (exit $code)" $before ([math]::Max([int64]0, $before - $after)) @{ output = ($output.Trim() -split "`n" | Select-Object -Last 5) -join ' / ' }
+                Add-Result $id $status "ran: $cmdText (exit $code)" $estimate ([math]::Max([int64]0, $before - $after)) @{ output = ($output.Trim() -split "`n" | Select-Object -Last 5) -join ' / ' }
             }
             'delivery-optimization' {
                 $before = Measure-Spec $t 0
@@ -173,11 +183,11 @@ $resPath = Join-Path $dataDir ("results\clean-$runId-$(if ($Execute) { 'executed
 $summary | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $resPath -Encoding UTF8
 
 if ($Execute) {
-    foreach ($r in $results | Where-Object { $_.status -eq 'cleaned' }) {
-        [void](Write-WMJournal @{ kind = 'clean'; runId = $runId; target = $r.id; freedBytes = $r.freedBytes; undoable = $false })
+    foreach ($r in $results | Where-Object { $_.status -in 'cleaned','partial' }) {
+        [void](Write-WMJournal @{ kind = 'clean'; runId = $runId; target = $r.id; status = $r.status; freedBytes = $r.freedBytes; undoable = $false })
     }
     Write-Host ''
-    Write-Host "Freed (sum of deleted files): $(Format-WMBytes $freedTotal)   Estimated beforehand: $(Format-WMBytes $estTotal)" -ForegroundColor Cyan
+    Write-Host "Removed (logical sizes and measured changes): $(Format-WMBytes $freedTotal)   Estimated beforehand: $(Format-WMBytes $estTotal)" -ForegroundColor Cyan
     Write-Host ("Drive free-space change: " + (($driveDelta.GetEnumerator() | ForEach-Object { "$($_.Key) {0}{1}" -f $(if ($_.Value -ge 0) { '+' } else { '-' }), (Format-WMBytes ([math]::Abs($_.Value))) }) -join ', '))
 } else {
     Write-Host ''

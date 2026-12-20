@@ -49,9 +49,23 @@ Most Windows "optimizer" scripts do too much at once: they delete event logs, st
 |---|---|---|
 | **audit** (default) | No | Full read-only analysis: system, storage, recoverable space, startup, services, apps, performance, gaming, drivers, stability, security, dev environment. Findings ranked by severity with a recommendation for each. |
 | **clean** | Only what you approve | Temp files, caches (browser, Discord, VS Code, launchers, package managers), logs, crash reports and installer leftovers, sorted into risk tiers with size estimates. |
-| **debloat** | Only what you approve | Optional startup programs, preinstalled Store apps, unnecessary third-party auto-start services, trialware and "optimizer" utilities. Every change is reversible. |
+| **debloat** | Only what you approve | Optional startup programs, preinstalled Store apps, unnecessary third-party auto-start services, trialware and "optimizer" utilities. Some removed apps require a manual reinstall. |
 | **optimise** | Only what you approve | Evidence-based gaming checks: refresh rate, RAM speed (EXPO/XMP) and channels, power plan, Game Mode, AMD X3D core-parking requirements, GPU driver age, stability errors (WHEA/TDR/BSOD), library drive type, network link. |
 | **deep** | Only what you approve | All of the above, plus elevated checks (DISM component store, image health, SMART wear) and a node_modules scan, combined into a prioritised maintenance plan. |
+
+## New checks and reports
+
+| Ask Claude | What happens |
+|---|---|
+| “Am I ready to play?” | `ready` samples CPU and memory, refresh rates, Game Mode and pending restarts. |
+| “Check my streaming setup” | `streaming` checks Sunshine, Apollo, Moonlight, virtual displays and active network links. It does not benchmark internet speed or latency. |
+| “What is taking up space?” | `explore` lists large folders, likely duplicate files, old installers and installed apps with missing folders. All results are for manual review. |
+| “Make a shareable health summary” | `share` produces a separate HTML file with counts only. No names, paths, history, machine details or raw messages are included. |
+| “Set up a monthly health check” | `schedule` previews a read-only Windows task. It requires approval to register. |
+
+Normal audits write an offline HTML dashboard alongside Markdown and JSON. Expand a finding for the recommended action. The history table shows free space, enabled startup items, crashes and high-priority findings across up to eight matching reports from the 60 newest snapshots. Missing checks and old report formats are excluded from finding comparisons. Keep the full reports private.
+
+Choose **General** for routine checks, **Gaming** for the pre-game summary, **Developer** for project dependency scans, **Streaming** for host diagnostics or **Laptop** for battery charge and low-power warnings. Profiles add checks without changing cleanup permissions.
 
 ## Install
 
@@ -147,12 +161,18 @@ Plugin skills are named `plugin:skill`, so the command is:
 
 You can also just ask, e.g. *"my PC feels slow, can you check it?"* or *"free up some space on C:"*. Claude picks the skill up from its description.
 
+### Personal protection list
+
+Copy [protect.example.json](plugins/windows-maintenance/skills/windows-maintenance/config/protect.example.json) to `%LOCALAPPDATA%\WindowsMaintenance\protect.json` and replace the examples with your own entries. Ask Claude to do this if you prefer. Each field is optional. Use absolute local paths or environment variables, cleanup target IDs, startup names, service names and Store package names. Matching is case-insensitive. The file survives plugin updates.
+
+A protected path blocks overlapping cleanup folders. External cleaners, including package managers and the Recycle Bin, are skipped when custom paths are configured because they cannot enforce folder exclusions. Use target IDs alone to block individual cleaners. Invalid settings stop cleanup.
+
 ## How a run works
 
 ```text
 1. Assess    read-only audit  -> JSON snapshot + Markdown report
 2. Plan      findings + proposed actions grouped:
-               A  safe & reversible      (tier-1 cleanup, optional startup items, Balanced plan)
+               A  low impact            (permanent tier-1 cleanup, optional startup items, Balanced plan)
                B  has a cost / admin     (tier-2 cleanup, services -> Manual, Store app removal)
                C  your call / manual     (Recycle Bin, BIOS EXPO, hardware, uninstalls)
 3. Ask       explicit approval per group/item. Nothing happens without it
@@ -173,7 +193,7 @@ Protection is enforced by the scripts, so it holds even if an instruction is mis
 - **Never kills apps.** If Chrome, Discord or Steam is running, that target is skipped and you are asked to close the app.
 - **Protected functionality.** No override exists for Steam; Xbox app, Game Pass, Gaming Services and Game Bar; Microsoft Store; AMD Adrenalin and chipset services (including the 3D V-Cache optimizer); Moonlight, Sunshine, Apollo, Parsec, OBS and virtual display drivers; Tailscale and ZeroTier; or anti-cheat (EasyAntiCheat, BattlEye, Vanguard, FACEIT, EA AntiCheat, XIGNCODE and more).
 - **Security is report-only.** Defender, Firewall, SmartScreen, UAC, Secure Boot, TPM, BitLocker, VBS/Memory Integrity, Windows Update and Smart App Control are never disabled or reconfigured.
-- **Reversible changes.** Startup items are disabled through `StartupApproved`, the same switch Task Manager uses. Services only go Automatic → Manual, never Disabled. Store apps are removed per user and can be reinstalled. Every change is journaled with its previous state, and `Undo-Change.ps1` reverses it.
+- **Reversible changes.** Startup items are disabled through `StartupApproved`, the same switch Task Manager uses. Services only go Automatic → Manual, never Disabled. Store apps are removed per user and can be reinstalled. Undo checks the restored value before marking success. App recovery can require a manual reinstall and cannot guarantee restoration of app data. Deleted files cannot be undone.
 - **Honest numbers.** Estimates, the sum of deleted files and the measured change in drive free space are reported separately.
 
 Full details: [`references/safety-policy.md`](plugins/windows-maintenance/skills/windows-maintenance/references/safety-policy.md).
@@ -237,6 +257,24 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "$wm\Invoke-Audit.ps1" -Mode Audit
 | `Compare-Audit.ps1 [-Before f] [-After f]` | No | Before-and-after maintenance report |
 | `WinMaint.Common.ps1` | n/a | Shared helpers and the guarded file walker (C#, compiled at runtime) |
 
+### Standalone examples
+
+After setting `$wm` above, these commands run in a PowerShell window.
+
+```powershell
+& "$wm\Invoke-Audit.ps1" -Mode Ready -Profile Gaming
+& "$wm\Invoke-Audit.ps1" -Mode Streaming
+& "$wm\Invoke-Audit.ps1" -Mode Explore -ExploreRoots 'D:\Projects','D:\Downloads'
+& "$wm\Invoke-Audit.ps1" -Mode Audit -Profile Laptop -Privacy
+& "$wm\Set-AuditSchedule.ps1" -Action Status
+& "$wm\Set-AuditSchedule.ps1" -Action Enable -Hour 18 -Profile General
+& "$wm\Set-AuditSchedule.ps1" -Action Disable
+```
+
+**Monthly checks are off by default.** Enable and Disable show previews until you add `-Execute`. The task runs as the signed-in user on the first of each month at 6 pm local time by default. A local pop-up flags medium or high findings, incomplete checks or an audit failure. No cleanup runs. The task uses a retained copy of the audit scripts and the current user's protection settings. Run Enable again after updating the plugin to refresh this copy. Disable unregisters the task and keeps previous reports and script copies.
+
+Explore and Deep inspect Downloads, Desktop, Videos and Documents by default. Use `-ExploreRoots` to change the folders. Scanning stops after 25 seconds or 30,000 entries, skips redirected folders and marks partial results. Files of at least 10 MB with matching names and sizes are possible duplicates. Verify contents manually. An installer over 90 days old or a missing installation folder is a prompt to investigate, never permission to delete.
+
 ## Repository layout
 
 ```text
@@ -256,7 +294,7 @@ assets/  docs/  README.md  LICENSE
 Everything the skill writes goes to `%LOCALAPPDATA%\WindowsMaintenance\`:
 
 ```text
-reports\   audit-<time>-<mode>-<label>.json / .md, maintenance-report-<time>.md
+reports\   audit-<time>-<mode>-<label>.json / .md / .html, share-<time>.html, maintenance-report-<time>.md
 results\   clean-<time>-dryrun|executed.json
 backups\   <time>\  registry exports, services.csv, appx-packages.csv, power plan .pow
 journal.jsonl       every change, cleanup, backup and undo, with previous state
@@ -288,11 +326,15 @@ Functionality was reviewed (read-only, nothing executed or vendored) from these 
 
 ## Limitations
 
-- Without elevation, a few system folders can't be measured and are marked *measurement incomplete*. Run `deep` elevated for exact figures.
-- The npm estimate shows the whole cache size, but `npm cache verify` only removes unreferenced data, so real recovery is usually smaller.
+- Without elevation, a few system folders can't be measured and are marked *measurement incomplete*. Elevation can improve coverage, but time limits and redirects can still leave partial totals.
+- Cache verification and pruning have unpredictable results. The audit excludes uncertain recovery, unavailable tools and blocked targets from estimates. Actual drive free space can also change during a run.
 - Refresh-rate detection uses WMI and may under-report on some multi-monitor setups.
-- Checks are tuned for AMD and NVIDIA desktop gaming PCs. Laptop battery health is not assessed.
+- Checks are tuned for AMD and NVIDIA desktop gaming PCs. The laptop profile reports charge and discharge state. Battery wear is not measured.
 - Findings and English-only text parsing (DISM, `pnputil`) assume an English Windows display language.
+
+## Tests
+
+GitHub Actions runs the PowerShell checks on Windows using both 5.1 and 7. The tests use disposable files, mocked failure paths and read-only audits. They leave task registration, live configuration changes and restore points to manual Windows verification.
 
 ## License
 
